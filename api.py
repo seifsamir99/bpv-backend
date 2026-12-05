@@ -131,6 +131,65 @@ def health_check():
 
 
 # ============================================================================
+# DASHBOARD: dismissed "Needs attention" alerts (shared by every device)
+# ============================================================================
+# The alerts themselves are worked out in the browser (bpv-frontend
+# useDashboardAlerts.js); only what the office dismissed is stored here, so a
+# dismissal on one PC hides the alert everywhere. Table created by
+# execution/migrate_dashboard_dismissals.py.
+
+_DISMISS_MAX_ID = 200
+_DISMISS_MAX_MEMBERS = 2000
+_DISMISS_MAX_MEMBER_LEN = 500
+
+
+@app.route('/api/dashboard/dismissed', methods=['GET'])
+def dashboard_dismissed_list():
+    try:
+        rows = pgdb.q("SELECT alert_id, members FROM dashboard_dismissed_alerts")
+        return jsonify({"success": True, "data": {r["alert_id"]: r["members"] for r in rows}})
+    except Exception as e:
+        return jsonify({"success": False, "error": safe_error(e)}), 500
+
+
+@app.route('/api/dashboard/dismissed', methods=['POST'])
+def dashboard_dismiss():
+    """Body: {alertId, members: [str]}. Re-dismissing unions the members, so
+    two devices dismissing the same alert never undo each other."""
+    data = request.get_json(silent=True) or {}
+    alert_id = str(data.get('alertId') or '').strip()
+    members = data.get('members') or []
+    if not alert_id or len(alert_id) > _DISMISS_MAX_ID:
+        return jsonify({"success": False, "error": "alertId is required"}), 400
+    if (not isinstance(members, list) or len(members) > _DISMISS_MAX_MEMBERS
+            or any(not isinstance(m, str) or len(m) > _DISMISS_MAX_MEMBER_LEN for m in members)):
+        return jsonify({"success": False, "error": "members must be a list of strings"}), 400
+    try:
+        row = pgdb.q_one(
+            """INSERT INTO dashboard_dismissed_alerts (alert_id, members)
+               VALUES (%s, %s::jsonb)
+               ON CONFLICT (alert_id) DO UPDATE SET
+                 members = (SELECT coalesce(jsonb_agg(DISTINCT m), '[]'::jsonb)
+                              FROM jsonb_array_elements(
+                                dashboard_dismissed_alerts.members || EXCLUDED.members) AS m),
+                 dismissed_at = now()
+               RETURNING alert_id, members""",
+            (alert_id, json.dumps(members)))
+        return jsonify({"success": True, "data": {row["alert_id"]: row["members"]}})
+    except Exception as e:
+        return jsonify({"success": False, "error": safe_error(e)}), 500
+
+
+@app.route('/api/dashboard/dismissed/<path:alert_id>', methods=['DELETE'])
+def dashboard_restore(alert_id):
+    try:
+        pgdb.execute("DELETE FROM dashboard_dismissed_alerts WHERE alert_id = %s", (alert_id,))
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"success": False, "error": safe_error(e)}), 500
+
+
+# ============================================================================
 # BPV (Bank Payment Vouchers)
 # ============================================================================
 
