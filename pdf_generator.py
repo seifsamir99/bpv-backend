@@ -435,20 +435,47 @@ class PDFGenerator:
         s_lbl = ParagraphStyle('lpo_lbl', fontName='Helvetica-Bold', fontSize=9)
         s_val = ParagraphStyle('lpo_val', fontName='Helvetica', fontSize=9)
 
-        info_data = [
-            [Paragraph('LPO No:', s_lbl), str(lpo_num),
-             Paragraph('Supplier:', s_lbl), supplier_name],
-            [Paragraph('Date:', s_lbl), lpo_date,
-             Paragraph('Quote Ref:', s_lbl), quote_ref],
-            [Paragraph('Newell TRN:', s_lbl), str(self.company_trn), '', ''],
-        ]
+        # Left: this LPO. Right: the supplier, with whichever contact details
+        # were typed on the form (blank ones are left out, so an LPO with only
+        # a supplier name looks as it always did). Values are Paragraphs so a
+        # long name or address wraps instead of running off the page, and are
+        # escaped because '&' in a company name breaks Paragraph markup.
+        from xml.sax.saxutils import escape as _esc
+
+        def _v(text):
+            return Paragraph(_esc(str(text or '')), s_val)
+
+        def _sup(*keys):
+            for k in keys:
+                val = str(supplier.get(k) or '').strip()
+                if val:
+                    return val
+            return ''
+
+        left = [('LPO No:', str(lpo_num)), ('Date:', lpo_date),
+                ('Quote Ref:', quote_ref), ('Newell TRN:', str(self.company_trn))]
+        right = [('Supplier:', supplier_name)] + [
+            (lbl, val) for lbl, val in (
+                ('Attn:',    _sup('contact', 'Contact Person')),
+                ('Tel:',     _sup('phone', 'Phone')),
+                ('Email:',   _sup('email', 'Email')),
+                ('TRN:',     _sup('trn', 'TRN')),
+                ('Address:', _sup('address', 'Address')),
+            ) if val]
+        info_data = []
+        for i in range(max(len(left), len(right))):
+            row = []
+            for side in (left, right):
+                if i < len(side):
+                    row += [Paragraph(side[i][0], s_lbl), _v(side[i][1])]
+                else:
+                    row += ['', '']
+            info_data.append(row)
         info_tbl = Table(info_data,
-                         colWidths=[0.85*inch, 2.1*inch, 1.0*inch, 3.32*inch])
+                         colWidths=[1.0*inch, 1.95*inch, 0.85*inch, 3.47*inch])
         info_tbl.setStyle(TableStyle([
             ('FONTSIZE', (0, 0), (-1, -1), 9),
-            ('FONTNAME', (1, 0), (1, -1), 'Helvetica'),
-            ('FONTNAME', (3, 0), (3, -1), 'Helvetica'),
-            ('VALIGN',   (0, 0), (-1, -1), 'MIDDLE'),
+            ('VALIGN',   (0, 0), (-1, -1), 'TOP'),
             ('TOPPADDING',    (0, 0), (-1, -1), 2),
             ('BOTTOMPADDING', (0, 0), (-1, -1), 2),
         ]))
