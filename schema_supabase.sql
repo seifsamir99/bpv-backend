@@ -49,6 +49,29 @@ create table if not exists manual_pdc (
   created_at  timestamptz not null default now()
 );
 
+-- Cheque Release tracker (/cheque-release, manager link /cheques/<token>):
+-- "this cheque has left the bank", flipped only by the manager. Separate from
+-- pdc_status / cdc_status on purpose. Keyed by bpv_no + cheque_no (BPV edits
+-- re-insert line items, so their ids don't survive); manual PDCs use
+-- bpv_no = 'manual:<manual_pdc.id>'. Added by migrate_cheque_release.py.
+create table if not exists cheque_release (
+  kind        text not null check (kind in ('PDC','CDC')),
+  bpv_no      text not null,
+  cheque_no   text not null,
+  released    boolean not null default false,
+  released_at timestamptz,
+  updated_at  timestamptz not null default now(),
+  primary key (kind, bpv_no, cheque_no)
+);
+
+-- Tokens for links handed outside the office, one per purpose
+-- ('cheque_release' = the manager's cheque link). Resetting rotates the token.
+create table if not exists public_links (
+  purpose    text primary key,
+  token      text not null unique,
+  created_at timestamptz not null default now()
+);
+
 -- Employees: labour + staff unified (was two tabs with different layouts).
 -- rate_per_hour / ot_hours are labour-only; deductions is staff-only.
 create table if not exists employees (
@@ -773,3 +796,15 @@ create table if not exists assistant_knowledge_changes (
 
 create index if not exists assistant_knowledge_changes_created_idx on assistant_knowledge_changes (created_at desc);
 create index if not exists assistant_update_runs_started_idx on assistant_update_runs (started_at desc);
+
+-- ============================================================================
+-- Dashboard: alerts the office dismissed on the "Needs attention" panel
+-- (execution/migrate_dashboard_dismissals.py). Shared so every device hides
+-- the same ones. members = what the alert was about when dismissed; the alert
+-- stays hidden while all its current members are in here.
+-- ============================================================================
+create table if not exists dashboard_dismissed_alerts (
+  alert_id      text primary key,                   -- e.g. 'pdc-1298', 'pdc-old', 'checkout-412'
+  members       jsonb not null default '[]'::jsonb, -- array of strings; grows by union on re-dismiss
+  dismissed_at  timestamptz not null default now()
+);

@@ -23,6 +23,7 @@ import credit_form_service as credit_form
 import payment_cert_service as payment_cert
 import supplier_ledger_service as supplier_ledger
 import project_service as project_svc
+import cheque_release_service as cheque_release
 import statement_extraction
 import lpo_records_service
 import job_order_records_service
@@ -581,6 +582,83 @@ def bulk_update_cdc_status():
             updates = data.get('updates', [])
         result = bpv_service.bulk_update_cdc_status(updates)
         return jsonify(result)
+    except Exception as e:
+        return jsonify({"success": False, "error": safe_error(e)}), 500
+
+
+# ============================================================================
+# CHEQUE RELEASE TRACKER (directives/cheque_release.md)
+# Office reads it here; only the manager's token link can flip a switch.
+# ============================================================================
+
+def _cheque_release_month_args():
+    today = datetime.now()
+    year = int(request.args.get('year', today.year))
+    month = int(request.args.get('month', today.month - 1))  # 0-indexed, like the rest of the API
+    return year, month
+
+
+def _cheque_release_json_public(data):
+    """The manager's view: the cheques and totals, nothing else from the app."""
+    keep = ('kind', 'bpvNo', 'company', 'chequeNo', 'chequeDate', 'amount',
+            'description', 'released', 'releasedAt')
+    slim = lambda lst: [{k: c[k] for k in keep} for c in lst]
+    return {'year': data['year'], 'month': data['month'], 'totals': data['totals'],
+            'pdc': slim(data['pdc']), 'cdc': slim(data['cdc'])}
+
+
+@app.route('/api/cheque-release', methods=['GET'])
+def cheque_release_month():
+    try:
+        year, month = _cheque_release_month_args()
+        return jsonify({'success': True, 'data': cheque_release.build_month(year, month)})
+    except Exception as e:
+        return jsonify({"success": False, "error": safe_error(e)}), 500
+
+
+@app.route('/api/cheque-release/link', methods=['GET'])
+def cheque_release_link():
+    try:
+        return jsonify({'success': True, 'data': {'token': cheque_release.get_or_create_link()}})
+    except Exception as e:
+        return jsonify({"success": False, "error": safe_error(e)}), 500
+
+
+@app.route('/api/cheque-release/link/reset', methods=['POST'])
+def cheque_release_link_reset():
+    try:
+        return jsonify({'success': True, 'data': {'token': cheque_release.reset_link()}})
+    except Exception as e:
+        return jsonify({"success": False, "error": safe_error(e)}), 500
+
+
+@app.route('/api/cheque-release/public/<token>', methods=['GET'])
+def cheque_release_public_month(token):
+    if not cheque_release.token_ok(token):
+        return jsonify({'success': False, 'error': 'Link not recognized'}), 404
+    try:
+        year, month = _cheque_release_month_args()
+        data = cheque_release.build_month(year, month)
+        return jsonify({'success': True, 'data': _cheque_release_json_public(data)})
+    except Exception as e:
+        return jsonify({"success": False, "error": safe_error(e)}), 500
+
+
+@app.route('/api/cheque-release/public/<token>/cheque', methods=['PUT'])
+def cheque_release_public_set(token):
+    if not cheque_release.token_ok(token):
+        return jsonify({'success': False, 'error': 'Link not recognized'}), 404
+    body = request.json or {}
+    if not isinstance(body.get('released'), bool):
+        return jsonify({'success': False, 'error': 'released must be true or false'}), 400
+    try:
+        result = cheque_release.set_released(
+            body.get('kind'), body.get('bpvNo'), body.get('chequeNo'), body['released'])
+        return jsonify({'success': True, 'data': result})
+    except LookupError as e:
+        return jsonify({'success': False, 'error': str(e)}), 404
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
     except Exception as e:
         return jsonify({"success": False, "error": safe_error(e)}), 500
 
