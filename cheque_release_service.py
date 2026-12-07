@@ -238,18 +238,24 @@ def set_released(kind, bpv_no, cheque_no, released):
 # The manager's link
 # ---------------------------------------------------------------------------
 
+def _new_token():
+    """8 characters (48 random bits): short enough to read out or type, far
+    too many to guess. The link is /c/<token> on bpv-checkin."""
+    return secrets.token_urlsafe(6)
+
+
 def get_or_create_link():
     """The current token for the manager's link, created on first use."""
     db.execute("""INSERT INTO public_links (purpose, token) VALUES (%s, %s)
                   ON CONFLICT (purpose) DO NOTHING""",
-               (LINK_PURPOSE, secrets.token_urlsafe(16)))
+               (LINK_PURPOSE, _new_token()))
     return db.q_one("SELECT token FROM public_links WHERE purpose = %s",
                     (LINK_PURPOSE,))['token']
 
 
 def reset_link():
     """Issue a new token; the old link stops working immediately."""
-    token = secrets.token_urlsafe(16)
+    token = _new_token()
     db.execute("""INSERT INTO public_links (purpose, token, created_at) VALUES (%s, %s, now())
                   ON CONFLICT (purpose) DO UPDATE SET token = EXCLUDED.token,
                                                       created_at = now()""",
