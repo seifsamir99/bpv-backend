@@ -410,6 +410,49 @@ create table if not exists lpo_records (
 );
 create index if not exists idx_lpo_records_date on lpo_records (lpo_date desc);
 
+-- Materials Library (/materials): every material ever put on an LPO, one row per
+-- item, matched by item_key (the LPO description normalised; never changes, so a
+-- rename keeps matching). name/unit/category/active are the office's; the last_*
+-- figures and times_ordered are re-derived from lpo_records by
+-- materials_service.rebuild_from_lpos() on every LPO save. active = false is
+-- "Removed" (kept so a rebuild doesn't re-add it). migrate_materials.py.
+create table if not exists materials (
+  id              bigint generated always as identity primary key,
+  item_key        text not null unique,
+  name            text not null,
+  unit            text not null default '',
+  category        text not null default 'Other',
+  active          boolean not null default true,
+  manual          boolean not null default false,
+  last_price      numeric,
+  last_supplier   text,
+  last_lpo_number text,
+  last_lpo_date   date,
+  times_ordered   int not null default 0,
+  created_at      timestamptz not null default now(),
+  updated_at      timestamptz not null default now()
+);
+create index if not exists idx_materials_category on materials (category, lower(name));
+
+-- Old LPOs from the "LPOs" Google Sheet (LPO 1014-1721, Aug 2025 - Aug 2026, before
+-- the /lpo page kept history). Material lines only; read by the materials rebuild
+-- alongside lpo_records. Kept apart so LPO History / Projects never see them.
+-- Filled (and refilled, replacing all rows) by execution/import_lpo_sheet.py.
+create table if not exists lpo_archive_lines (
+  id            bigint generated always as identity primary key,
+  lpo_number    text not null,          -- 'LPO-1507', same style as lpo_records
+  lpo_date      date,
+  supplier_name text,
+  site          text,                   -- the sheet tab it was typed on
+  description   text not null,
+  unit          text not null default '',
+  qty           text,
+  unit_price    numeric,
+  sheet_row     int,
+  imported_at   timestamptz not null default now()
+);
+create index if not exists idx_lpo_archive_lines_lpo on lpo_archive_lines (lpo_number);
+
 -- Job Order history: same pattern as lpo_records, for generate_job_order().
 create table if not exists job_order_records (
   id                     bigint generated always as identity primary key,

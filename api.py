@@ -26,6 +26,7 @@ import project_service as project_svc
 import cheque_release_service as cheque_release
 import statement_extraction
 import lpo_records_service
+import materials_service
 import job_order_records_service
 import wps_service
 import accounting_assistant
@@ -1278,6 +1279,7 @@ def lpo_gen_pdf():
             lpo_records_service.create_record(lpo_info, supplier, line_items)
         except Exception as e:
             app.logger.error("LPO history record save failed: %s", e, exc_info=True)
+        _sync_materials()
 
         # Move the counter past whatever number was used, typed or suggested.
         # GREATEST makes it atomic and one-way: it never goes backwards, so
@@ -1385,6 +1387,7 @@ def lpo_records_update(record_id):
     try:
         pdf_gen.generate_lpo(lpo_data, pdf_path)
         lpo_records_service.update_record(record_id, lpo_info, supplier, line_items)
+        _sync_materials()
         lpo_number = lpo_info.get('lpo_id', 'LPO')
         return send_file(pdf_path, mimetype='application/pdf', as_attachment=True,
                           download_name=f"{lpo_number}.pdf")
@@ -1398,9 +1401,72 @@ def lpo_records_delete(record_id):
         deleted = lpo_records_service.delete_record(record_id)
         if not deleted:
             return jsonify({"success": False, "error": "Record not found"}), 404
+        _sync_materials()
         return jsonify({"success": True})
     except Exception as e:
         return jsonify({"success": False, "error": safe_error(e)}), 500
+
+
+# ---------------------------------------------------------------------------
+# Materials Library (/materials): every material from the LPOs, categorised.
+# Office-only, like every bpv-frontend route. See directives/materials_library.md.
+# ---------------------------------------------------------------------------
+
+def _sync_materials():
+    """Re-derive the Materials Library from lpo_records after any LPO save or
+    delete. Non-fatal, like the history save: it must never block an LPO."""
+    try:
+        materials_service.rebuild_from_lpos()
+    except Exception as e:
+        app.logger.error("Materials Library sync failed: %s", e, exc_info=True)
+
+
+@app.route('/api/materials', methods=['GET'])
+def materials_list():
+    try:
+        include_removed = request.args.get('include_removed') in ('1', 'true')
+        return jsonify({'success': True, 'data': {
+            'items': materials_service.list_items(include_removed),
+            'categories': materials_service.CATEGORIES}})
+    except Exception as e:
+        return jsonify({'success': False, 'error': safe_error(e)}), 500
+
+
+@app.route('/api/materials', methods=['POST'])
+def materials_add():
+    body = request.get_json(silent=True) or {}
+    try:
+        item = materials_service.add_item(body.get('name'), body.get('unit', ''), body.get('category'))
+        return jsonify({'success': True, 'data': item})
+    except FileExistsError as e:
+        return jsonify({'success': False, 'error': str(e)}), 409
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except Exception as e:
+        return jsonify({'success': False, 'error': safe_error(e)}), 500
+
+
+@app.route('/api/materials/<int:item_id>', methods=['PUT'])
+def materials_update(item_id):
+    body = request.get_json(silent=True) or {}
+    changes = {k: body[k] for k in ('name', 'unit', 'category', 'active') if k in body}
+    try:
+        item = materials_service.update_item(item_id, changes)
+        if not item:
+            return jsonify({'success': False, 'error': 'Item not found'}), 404
+        return jsonify({'success': True, 'data': item})
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except Exception as e:
+        return jsonify({'success': False, 'error': safe_error(e)}), 500
+
+
+@app.route('/api/materials/sync', methods=['POST'])
+def materials_sync():
+    try:
+        return jsonify({'success': True, 'data': materials_service.rebuild_from_lpos()})
+    except Exception as e:
+        return jsonify({'success': False, 'error': safe_error(e)}), 500
 
 
 # ============================================================================
