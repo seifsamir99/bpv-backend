@@ -27,6 +27,7 @@ import cheque_release_service as cheque_release
 import statement_extraction
 import lpo_records_service
 import materials_service
+import material_requests_service as material_requests
 import job_order_records_service
 import wps_service
 import accounting_assistant
@@ -1465,6 +1466,119 @@ def materials_update(item_id):
 def materials_sync():
     try:
         return jsonify({'success': True, 'data': materials_service.rebuild_from_lpos()})
+    except Exception as e:
+        return jsonify({'success': False, 'error': safe_error(e)}), 500
+
+
+# ---------------------------------------------------------------------------
+# Material Requests: engineers pick from the library on bpv-checkin
+# /materials/<token>; the office reviews on /material-requests and sends a
+# plain material list PDF to suppliers for a quote. Public routes are under
+# /api/mr/<token> and return NO prices. See directives/material_requests.md.
+# ---------------------------------------------------------------------------
+
+@app.route('/api/mr/<token>', methods=['GET'])
+def material_request_page(token):
+    engineer = material_requests.get_engineer_by_token(token)
+    if engineer is None:
+        return jsonify({'success': False, 'error': 'Link not recognized'}), 404
+    try:
+        return jsonify({'success': True, 'data': {
+            'engineerName': engineer['name'],
+            'sites': labour_log.list_sites(),
+            'categories': material_requests.categories(),
+            'catalogue': material_requests.catalogue(),
+            'myRequests': material_requests.list_for_engineer(engineer['id']),
+        }})
+    except Exception as e:
+        return jsonify({'success': False, 'error': safe_error(e)}), 500
+
+
+@app.route('/api/mr/<token>', methods=['POST'])
+def material_request_send(token):
+    engineer = material_requests.get_engineer_by_token(token)
+    if engineer is None:
+        return jsonify({'success': False, 'error': 'Link not recognized'}), 404
+    body = request.get_json(silent=True) or {}
+    try:
+        saved = material_requests.create(engineer, body.get('site'), body.get('note'), body.get('lines'))
+        return jsonify({'success': True, 'data': {
+            'requestNo': saved['requestNo'],
+            'myRequests': material_requests.list_for_engineer(engineer['id'])}})
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except Exception as e:
+        return jsonify({'success': False, 'error': safe_error(e)}), 500
+
+
+@app.route('/api/material-requests', methods=['GET'])
+def material_requests_list():
+    try:
+        return jsonify({'success': True, 'data': material_requests.list_all(request.args.get('status') or None)})
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except Exception as e:
+        return jsonify({'success': False, 'error': safe_error(e)}), 500
+
+
+@app.route('/api/material-requests/new-count', methods=['GET'])
+def material_requests_new_count():
+    try:
+        return jsonify({'success': True, 'data': {'new': material_requests.new_count()}})
+    except Exception as e:
+        return jsonify({'success': False, 'error': safe_error(e)}), 500
+
+
+@app.route('/api/material-requests/<int:request_id>', methods=['PUT'])
+def material_requests_update(request_id):
+    body = request.get_json(silent=True) or {}
+    changes = {k: body[k] for k in ('status', 'officeNote', 'lpoNumber', 'items') if k in body}
+    try:
+        item = material_requests.update(request_id, changes)
+        if item is None:
+            return jsonify({'success': False, 'error': 'Request not found'}), 404
+        return jsonify({'success': True, 'data': item})
+    except (ValueError, KeyError, TypeError) as e:
+        return jsonify({'success': False, 'error': str(e) if isinstance(e, ValueError) else 'Bad items'}), 400
+    except Exception as e:
+        return jsonify({'success': False, 'error': safe_error(e)}), 500
+
+
+@app.route('/api/material-requests/<int:request_id>', methods=['DELETE'])
+def material_requests_delete(request_id):
+    try:
+        if not material_requests.delete(request_id):
+            return jsonify({'success': False, 'error': 'Request not found'}), 404
+        return jsonify({'success': True})
+    except Exception as e:
+        return jsonify({'success': False, 'error': safe_error(e)}), 500
+
+
+@app.route('/api/material-requests/<int:request_id>/pdf', methods=['POST'])
+def material_requests_pdf(request_id):
+    body = request.get_json(silent=True) or {}
+    try:
+        result = material_requests.material_list_pdf(request_id, body.get('lineIds') or None)
+        if result is None:
+            return jsonify({'success': False, 'error': 'Request not found'}), 404
+        pdf, request_no = result
+        return send_file(io.BytesIO(pdf), mimetype='application/pdf', as_attachment=True,
+                         download_name=f"Material_List_{request_no}.pdf")
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except Exception as e:
+        return jsonify({'success': False, 'error': safe_error(e)}), 500
+
+
+@app.route('/api/employees/<employee_id>/material-request', methods=['POST'])
+def set_material_request_access(employee_id):
+    """Office switches one person's material-request link on/off."""
+    enabled = bool((request.get_json(silent=True) or {}).get('enabled'))
+    try:
+        result = material_requests.set_access(employee_id, enabled)
+        if result is None:
+            return jsonify({'success': False, 'error': 'Employee not found'}), 404
+        return jsonify({'success': True, 'data': result})
     except Exception as e:
         return jsonify({'success': False, 'error': safe_error(e)}), 500
 

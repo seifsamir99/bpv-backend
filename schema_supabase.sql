@@ -453,6 +453,49 @@ create table if not exists lpo_archive_lines (
 );
 create index if not exists idx_lpo_archive_lines_lpo on lpo_archive_lines (lpo_number);
 
+-- Material Requests: site engineers order from the Materials Library on
+-- bpv-checkin /materials/<token> (no prices); the office sends a plain material
+-- list PDF to suppliers for a quote (execution/migrate_material_requests.py,
+-- directives/material_requests.md). employees.material_request_enabled is the
+-- office's per-person switch for the link.
+alter table employees add column if not exists material_request_enabled boolean not null default false;
+
+create table if not exists material_request_counter (
+  id    int primary key default 1 check (id = 1),
+  value int not null default 0
+);
+insert into material_request_counter (id, value) values (1, 0) on conflict (id) do nothing;
+
+create table if not exists material_requests (
+  id            bigint generated always as identity primary key,
+  request_no    text not null unique,            -- 'MR-0001'
+  employee_id   text,
+  engineer_name text not null default '',        -- copied at send
+  site          text not null default '',
+  note          text not null default '',        -- the engineer's note
+  status        text not null default 'new'
+                check (status in ('new', 'sent', 'done', 'rejected')),
+  office_note   text not null default '',        -- never shown to the engineer
+  lpo_number    text not null default '',
+  created_at    timestamptz not null default now(),
+  updated_at    timestamptz not null default now()
+);
+create index if not exists idx_material_requests_status on material_requests (status, created_at desc);
+create index if not exists idx_material_requests_employee on material_requests (employee_id, created_at desc);
+
+create table if not exists material_request_lines (
+  id          bigint generated always as identity primary key,
+  request_id  bigint not null references material_requests (id) on delete cascade,
+  seq         int not null default 0,
+  material_id bigint,                            -- null = typed in and not linked to the library
+  description text not null,                     -- copied at send, so renames don't change it
+  unit        text not null default '',
+  qty         numeric not null,
+  added_by_engineer boolean not null default false, -- typed in by the engineer and added to the library at send
+  brand       text not null default ''              -- optional brand the engineer asked for
+);
+create index if not exists idx_material_request_lines_req on material_request_lines (request_id, seq);
+
 -- Job Order history: same pattern as lpo_records, for generate_job_order().
 create table if not exists job_order_records (
   id                     bigint generated always as identity primary key,

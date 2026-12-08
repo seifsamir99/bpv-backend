@@ -78,6 +78,7 @@ def _labour_dict(row, row_index):
         'checkinToken': row.get('checkin_token'),
         'timeLogEnabled': bool(row.get('time_log_enabled')),
         'crewSheetEnabled': bool(row.get('crew_sheet_enabled')),
+        'materialRequestEnabled': bool(row.get('material_request_enabled')),
         **_adjustments(row),
     }
 
@@ -94,6 +95,7 @@ def _staff_dict(row, row_index):
         'checkinToken': row.get('checkin_token'),
         'timeLogEnabled': bool(row.get('time_log_enabled')),
         'crewSheetEnabled': bool(row.get('crew_sheet_enabled')),
+        'materialRequestEnabled': bool(row.get('material_request_enabled')),
         **_adjustments(row),
     }
 
