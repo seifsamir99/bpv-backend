@@ -3422,6 +3422,64 @@ def get_payroll():
     return jsonify({'success': True, 'data': data, 'savedFromSheet': True})
 
 
+# Extra charges under the payroll total (pension, transfer fee...), one list
+# per payroll month. ?month= is 0-indexed like the rest of the payroll API.
+def _payroll_extras_period(src):
+    try:
+        month = int(src.get('month'))
+        year = int(src.get('year'))
+    except (TypeError, ValueError):
+        return None
+    if not 0 <= month <= 11 or not 2000 <= year <= 2100:
+        return None
+    return year, month + 1
+
+
+@app.route('/api/payroll/extras', methods=['GET'])
+def get_payroll_extras():
+    period = _payroll_extras_period(request.args)
+    if not period:
+        return jsonify({'success': False, 'error': 'Missing or bad month/year'}), 400
+    try:
+        row = pgdb.q_one("SELECT items FROM payroll_extras WHERE year=%s AND month=%s", period)
+        return jsonify({'success': True, 'data': (row or {}).get('items') or []})
+    except Exception as e:
+        return jsonify({'success': False, 'error': safe_error(e)}), 500
+
+
+@app.route('/api/payroll/extras', methods=['PUT'])
+def put_payroll_extras():
+    body = request.json or {}
+    period = _payroll_extras_period(body)
+    items = body.get('items')
+    if not period or not isinstance(items, list):
+        return jsonify({'success': False, 'error': 'Missing month/year/items'}), 400
+    clean = []
+    for x in items[:50]:
+        if not isinstance(x, dict):
+            continue
+        try:
+            amount = round(float(x.get('amount') or 0), 2)
+        except (TypeError, ValueError):
+            amount = 0
+        clean.append({
+            'id': str(x.get('id') or '')[:40],
+            'label': str(x.get('label') or '')[:200],
+            'amount': amount,
+            'payBy': 'Cash' if x.get('payBy') == 'Cash' else 'Bank',
+        })
+    try:
+        pgdb.execute(
+            """INSERT INTO payroll_extras (year, month, items, updated_at)
+               VALUES (%s, %s, %s::jsonb, now())
+               ON CONFLICT (year, month) DO UPDATE
+                 SET items = EXCLUDED.items, updated_at = now()""",
+            (period[0], period[1], json.dumps(clean)))
+        return jsonify({'success': True, 'data': clean})
+    except Exception as e:
+        return jsonify({'success': False, 'error': safe_error(e)}), 500
+
+
 # ============================================================================
 # WPS ROSTER (bank salary-transfer file lines, per company)
 # ============================================================================
