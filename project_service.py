@@ -42,7 +42,11 @@ from decimal import Decimal, ROUND_HALF_UP
 import db
 
 TWOPLACES = Decimal('0.01')
-KINDS = ('advance', 'interim', 'final')
+KINDS = ('advance', 'interim', 'final')      # figures derived here, PDF printed by the app
+COMPUTED_KINDS = KINDS
+# Two more kinds come from /client-invoices (client_invoices_service):
+#   recorded  typed in as issued; not part of any certified chain
+#   unused    a number that was never issued, zero value
 STATUSES = ('included', 'excluded', 'security')
 _LOCK_NS = 0x9AC4  # pg_advisory_xact_lock(namespace, project_id)
 
@@ -82,7 +86,7 @@ def bpv_key(bpv_no, cheque_no, debit):
 # -- projects ----------------------------------------------------------------
 
 PROJECT_COLS = """id, code, name, client, client_trn, invoice_title, contract_value,
-                  advance_recovery_pct, retention_pct, vat_pct, match_terms, archived, created_at"""
+                  advance_recovery_pct, retention_pct, vat_pct, match_terms, archived, track_costs, created_at"""
 
 
 def _project_json(row):
@@ -97,9 +101,11 @@ def _project_json(row):
 
 
 def list_projects(include_archived=False):
-    sql = "SELECT %s FROM projects" % PROJECT_COLS
+    """Sites for /projects and the BPV project dropdown. A site kept only for
+    its invoices (track_costs = false) appears on /client-invoices alone."""
+    sql = "SELECT %s FROM projects WHERE track_costs" % PROJECT_COLS
     if not include_archived:
-        sql += " WHERE archived = false"
+        sql += " AND archived = false"
     return [_project_json(r) for r in db.q(sql + " ORDER BY code")]
 
 
@@ -179,6 +185,10 @@ def _invoice_json(row):
     if not row:
         return None
     out = dict(row)
+    # What the client certified but left out of this payment. Zero on anything
+    # compute_interim issues; a short-paid certificate shows it as DEDUCTIONS.
+    out['deductions'] = _f(out['cumulative_work'] - out['advance_recovery'] - out['retention']
+                           - out['prev_certified'] - out['total_ex_vat']) if out['kind'] in ('interim', 'final') else 0
     for k in _INV_MONEY:
         out[k] = _f(out[k])
     out['invoice_date'] = _iso(out['invoice_date'])
@@ -195,6 +205,17 @@ def list_invoices(project_id):
 def get_invoice(invoice_id):
     return _invoice_json(db.q_one("SELECT %s FROM project_invoices WHERE id = %%s" % INVOICE_COLS,
                                   (invoice_id,)))
+
+
+def invoice_mode(rows):
+    """'calculated' (derived from the client's cumulative figure), 'recorded'
+    (typed as issued), or '' for a site with neither yet. A site can't mix them:
+    a typed-in invoice is not in the chain, so the next certificate's 'previous
+    certified' would silently start from zero."""
+    kinds = {r['kind'] for r in rows}
+    if kinds & set(COMPUTED_KINDS):
+        return 'calculated'
+    return 'recorded' if 'recorded' in kinds else ''
 
 
 def _chain(rows):
@@ -292,6 +313,9 @@ def save_invoice(project_id, data):
                         "FROM project_invoices WHERE project_id = %s", (project_id,))
             cols = [d[0] for d in cur.description]
             rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+            if invoice_mode(rows) == 'recorded':
+                raise ProjectError("%s invoices are typed in as issued. Add this one on the "
+                                   "Main Contractor Invoices page." % project['code'])
             figs = _figures(project, kind, data, rows)
             if figs['cumulative_work'] > _money(project['contract_value']) and not data.get('allow_overrun'):
                 raise ProjectError("Cumulative work {:,.2f} is over the contract value {:,.2f}. "
@@ -320,23 +344,26 @@ def save_invoice(project_id, data):
 
 
 def delete_invoice(invoice_id):
-    """Only the latest invoice: removing one from the middle would change the
-    'previous certified' on every invoice already issued after it."""
+    """Only the latest calculated invoice: removing one from the middle would
+    change the 'previous certified' on every invoice already issued after it.
+    Nothing is built on a typed-in or unused number, so those can always go."""
     inv = get_invoice(invoice_id)
     if not inv:
         raise ProjectError("Invoice not found")
-    latest = db.q_one("SELECT max(invoice_no::int) AS n FROM project_invoices WHERE project_id = %s",
-                      (inv['project_id'],))
-    if int(latest['n'] or 0) != int(inv['invoice_no']):
-        raise ProjectError("Only the latest invoice can be deleted (Invoice %02d was issued after this one)"
-                           % int(latest['n']))
+    if inv['kind'] in COMPUTED_KINDS:
+        latest = db.q_one("SELECT max(invoice_no::int) AS n FROM project_invoices "
+                          "WHERE project_id = %s AND kind = ANY(%s)", (inv['project_id'], list(COMPUTED_KINDS)))
+        if int(latest['n'] or 0) != int(inv['invoice_no']):
+            raise ProjectError("Only the latest invoice can be deleted (Invoice %02d was issued after this one)"
+                               % int(latest['n']))
     db.execute("DELETE FROM project_invoices WHERE id = %s", (invoice_id,))
     return True
 
 
 # -- receipts ----------------------------------------------------------------
 
-RECEIPT_COLS = "id, project_id, invoice_id, receipt_date, cheque_no, bank, amount, note, created_at"
+RECEIPT_COLS = ("id, project_id, invoice_id, receipt_date, cheque_no, bank, amount, note, "
+                "payment_group, created_at")
 
 
 def _receipt_json(row):
@@ -375,7 +402,29 @@ def add_receipt(project_id, data):
 
 
 def delete_receipt(receipt_id):
-    if not db.execute("DELETE FROM project_receipts WHERE id = %s", (receipt_id,)):
+    """The copy of a cheque that paid several invoices is stored on one of its
+    rows, so it moves to another row of the same payment before that row goes.
+    'Same payment' is client_invoices_service._payment_keys, in SQL."""
+    def fn(conn):
+        with conn.cursor() as cur:
+            cur.execute(
+                """UPDATE project_files f SET receipt_id = o.id, project_id = o.project_id
+                   FROM (SELECT x.id, x.project_id
+                         FROM project_receipts r
+                         JOIN projects rp ON rp.id = r.project_id
+                         JOIN project_receipts x ON x.id <> r.id
+                         JOIN projects xp ON xp.id = x.project_id
+                         WHERE r.id = %s
+                           AND ((r.payment_group <> '' AND x.payment_group = r.payment_group)
+                             OR (ltrim(r.cheque_no, '0 ') <> ''
+                                 AND ltrim(x.cheque_no, '0 ') = ltrim(r.cheque_no, '0 ')
+                                 AND lower(trim(xp.client)) = lower(trim(rp.client))))
+                         ORDER BY x.id LIMIT 1) o
+                   WHERE f.receipt_id = %s""", (receipt_id, receipt_id))
+            cur.execute("DELETE FROM project_receipts WHERE id = %s", (receipt_id,))
+            return cur.rowcount
+
+    if not db.transaction(fn):
         raise ProjectError("Receipt not found")
     return True
 
@@ -657,12 +706,16 @@ def invoice_pdf_payload(invoice_id):
     inv = get_invoice(invoice_id)
     if not inv:
         raise ProjectError("Invoice not found")
+    if inv['kind'] not in COMPUTED_KINDS:
+        raise ProjectError("The app can't print this invoice. Upload its PDF on the "
+                           "Main Contractor Invoices page.")
     project = get_project(inv['project_id'])
     return {'invoice': inv, 'project': project, 'amount_in_words': words(inv['payable'])}
 
 
 def statement_payload(project_id):
     data = overview(project_id)
+    data['invoices'] = [i for i in data['invoices'] if i['kind'] != 'unused']
     s = data['summary']
     data['balance_in_words'] = words(s['owed_by_client'])
     return data

@@ -23,6 +23,7 @@ import credit_form_service as credit_form
 import payment_cert_service as payment_cert
 import supplier_ledger_service as supplier_ledger
 import project_service as project_svc
+import client_invoices_service as client_invoices
 import cheque_release_service as cheque_release
 import statement_extraction
 import lpo_records_service
@@ -2119,12 +2120,12 @@ def projects_invoice_delete(iid):
         return _proj_fail(e)
 
 
-def _send_project_pdf(build, name):
+def _send_project_pdf(build, name, inline=False):
     with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as tmp:
         pdf_path = tmp.name
     try:
         build(pdf_path)
-        return send_file(pdf_path, mimetype='application/pdf', as_attachment=True,
+        return send_file(pdf_path, mimetype='application/pdf', as_attachment=not inline,
                          download_name=name.replace('/', '-').replace(' ', '') + '.pdf')
     except Exception as e:
         return jsonify({"success": False, "error": safe_error(e)}), 500
@@ -2132,13 +2133,15 @@ def _send_project_pdf(build, name):
 
 @app.route('/api/projects/invoices/<int:iid>/pdf', methods=['GET'])
 def projects_invoice_pdf(iid):
+    """?inline=1 opens it in the browser instead of downloading."""
     try:
         payload = project_svc.invoice_pdf_payload(iid)
     except Exception as e:
         return _proj_fail(e)
     inv = payload['invoice']
     return _send_project_pdf(lambda p: pdf_gen.generate_client_tax_invoice(payload, p),
-                             'Tax Invoice %s - %s' % (inv['invoice_no'], payload['project']['code']))
+                             'Tax Invoice %s - %s' % (inv['invoice_no'], payload['project']['code']),
+                             inline=request.args.get('inline') == '1')
 
 
 @app.route('/api/projects/<int:pid>/statement/pdf', methods=['GET'])
@@ -2177,6 +2180,98 @@ def projects_costs_decide(pid):
         return jsonify({"success": True, "updated": n})
     except Exception as e:
         return _proj_fail(e)
+
+
+# ============================================================================
+# MAIN CONTRACTOR INVOICES (/client-invoices page) -- the same invoices and
+# receipts as /projects, plus the actual PDFs and cheque copies. Saves that can
+# carry a file are multipart: a JSON 'data' field and an optional 'file'.
+# ============================================================================
+
+def _ci_fail(exc):
+    if isinstance(exc, client_invoices.NeedsConfirm):
+        return jsonify({"success": False, "error": str(exc), "needs_confirm": True}), 409
+    return _proj_fail(exc)
+
+
+def _ci_form():
+    try:
+        return json.loads(request.form.get('data') or '{}'), request.files.get('file')
+    except ValueError:
+        raise project_svc.ProjectError("The form could not be read")
+
+
+@app.route('/api/client-invoices', methods=['GET'])
+def client_invoices_list():
+    try:
+        return jsonify({"success": True, "clients": client_invoices.list_all()})
+    except Exception as e:
+        return _ci_fail(e)
+
+
+@app.route('/api/client-invoices/<int:pid>/invoices', methods=['POST'])
+def client_invoices_add(pid):
+    try:
+        data, file = _ci_form()
+        return jsonify({"success": True, "invoice": client_invoices.save_recorded(pid, data, file)})
+    except Exception as e:
+        return _ci_fail(e)
+
+
+@app.route('/api/client-invoices/<int:pid>/invoices/<int:iid>', methods=['PUT'])
+def client_invoices_edit(pid, iid):
+    try:
+        data, file = _ci_form()
+        return jsonify({"success": True, "invoice": client_invoices.save_recorded(pid, data, file, iid)})
+    except Exception as e:
+        return _ci_fail(e)
+
+
+@app.route('/api/client-invoices/payments', methods=['POST'])
+def client_invoices_payment():
+    try:
+        data, file = _ci_form()
+        return jsonify({"success": True, "receipt_ids": client_invoices.record_payment(data, file)})
+    except Exception as e:
+        return _ci_fail(e)
+
+
+@app.route('/api/client-invoices/files', methods=['POST'])
+def client_invoices_file_add():
+    """Form: kind (invoice | replaced | cheque | other), owner_id, file."""
+    try:
+        file = request.files.get('file')
+        if not file:
+            raise project_svc.ProjectError("No file chosen")
+        saved = client_invoices.add_file(request.form.get('kind'), request.form.get('owner_id', type=int),
+                                         file.filename, file.read(client_invoices.MAX_UPLOAD + 1))
+        return jsonify({"success": True, "file": saved})
+    except Exception as e:
+        return _ci_fail(e)
+
+
+@app.route('/api/client-invoices/files/<token>', methods=['GET'])
+def client_invoices_file_get(token):
+    try:
+        row = client_invoices.get_file(token)
+    except project_svc.ProjectError as e:
+        return _proj_fail(e, 404)
+    except Exception as e:
+        return _ci_fail(e)
+    resp = send_file(io.BytesIO(row['data']), mimetype=row['mime'], download_name=row['filename'],
+                     as_attachment=request.args.get('download') == '1')
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    resp.headers['Cache-Control'] = 'private, no-store'
+    return resp
+
+
+@app.route('/api/client-invoices/files/<token>', methods=['DELETE'])
+def client_invoices_file_delete(token):
+    try:
+        client_invoices.delete_file(token)
+        return jsonify({"success": True})
+    except Exception as e:
+        return _ci_fail(e)
 
 
 # ============================================================================

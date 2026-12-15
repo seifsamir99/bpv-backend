@@ -684,7 +684,8 @@ create table if not exists projects (
   vat_pct              numeric(5,2) not null default 5,
   match_terms          text[] not null default '{}',    -- words that suggest a cost belongs here
   archived             boolean not null default false,
-  created_at           timestamptz not null default now()
+  created_at           timestamptz not null default now(),
+  track_costs          boolean not null default true    -- false: invoices only, shown on /client-invoices alone
 );
 
 -- Every derived figure stored at issue (like payment_certificates): a reprint
@@ -695,7 +696,7 @@ create table if not exists project_invoices (
   invoice_no         text not null,
   ref_number         text not null default '',
   invoice_date       date not null,
-  kind               text not null default 'interim',   -- advance | interim | final
+  kind               text not null default 'interim',   -- advance | interim | final, plus recorded (typed as issued) | unused (number never issued)
   client_pc          text not null default '',
   cumulative_work    numeric(14,2) not null default 0,  -- the one figure typed: client's cumulative certified work
   prev_work          numeric(14,2) not null default 0,
@@ -724,9 +725,28 @@ create table if not exists project_receipts (
   bank         text not null default '',
   amount       numeric(14,2) not null,
   note         text not null default '',
-  created_at   timestamptz not null default now()
+  created_at   timestamptz not null default now(),
+  payment_group text not null default ''                -- same value = one cheque split over several invoices
 );
 create index if not exists project_receipts_project_idx on project_receipts (project_id, receipt_date);
+
+-- The actual invoice PDFs and cheque copies (/client-invoices page). A cheque
+-- that paid several invoices has its copy stored once. Created by
+-- migrate_client_invoices.py.
+create table if not exists project_files (
+  id          bigint generated always as identity primary key,
+  token       text not null unique,              -- unguessable; the only way to fetch the file
+  project_id  bigint not null references projects(id) on delete cascade,
+  invoice_id  bigint references project_invoices(id) on delete cascade,
+  receipt_id  bigint references project_receipts(id) on delete cascade,
+  kind        text not null check (kind in ('invoice', 'replaced', 'cheque', 'other')),
+  filename    text not null,
+  mime        text not null,
+  size_bytes  int  not null,
+  data        bytea not null,
+  created_at  timestamptz not null default now()
+);
+create index if not exists project_files_project_idx on project_files (project_id);
 
 -- The user's decision on each suggested cost. BPV keys are 'bpv_no|cheque_no|debit'
 -- because BPV edits delete and re-insert lines (ids are not stable); a changed

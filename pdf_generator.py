@@ -1386,7 +1386,7 @@ class PDFGenerator:
                 ('AMOUNT CERTIFIED', money(inv['cumulative_work'])),
                 ('LESS ADVANCE RECOVERY (%g %%)' % proj['advance_recovery_pct'], less(inv['advance_recovery'])),
                 ('LESS RETENTION (%g %%)' % proj['retention_pct'], less(inv['retention'])),
-                ('DEDUCTIONS', less(0)),
+                ('DEDUCTIONS', less(inv['deductions'])),
                 ('PREVIOUS CERTIFIED PAID AMOUNT', less(inv['prev_certified'])),
                 ('TOTAL AMOUNT', money(inv['total_ex_vat'])),
                 ('VAT (%g%%)' % proj['vat_pct'], money(inv['vat'])),
