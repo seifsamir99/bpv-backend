@@ -1785,7 +1785,12 @@ def cash_purchases_photo(photo_id):
         return err
     if data is None:
         return jsonify({'success': False, 'error': 'Photo not found'}), 404
-    resp = send_file(io.BytesIO(data[0]), mimetype=data[1])
+    if request.args.get('download') == '1':
+        name = re.sub(r'[^A-Za-z0-9_.-]+', '_', request.args.get('name') or '').strip('_.')[:80]
+        resp = send_file(io.BytesIO(data[0]), mimetype=data[1], as_attachment=True,
+                         download_name=f"{name or f'invoice_photo_{photo_id}'}.jpg")
+    else:
+        resp = send_file(io.BytesIO(data[0]), mimetype=data[1])
     resp.headers['Cache-Control'] = 'private, max-age=86400'
     return resp
 

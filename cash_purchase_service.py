@@ -597,6 +597,10 @@ def _export_rows(employee_id, date_from, date_to):
                          BETWEEN %s AND %s
                    ORDER BY day, i.id""",
                 (str(employee_id), _iso_date(date_from, required=True), _iso_date(date_to, required=True)))
+    if not rows:
+        a, b = _iso_date(date_from, required=True), _iso_date(date_to, required=True)
+        raise CashError(f"No invoices dated between {a:%d/%m/%Y} and {b:%d/%m/%Y}. "
+                        "Move the From date back to include them.")
     return rows
 
 
