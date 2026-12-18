@@ -660,51 +660,93 @@ def _export_rows(employee_id, date_from, date_to):
     return rows
 
 
+SHEETS = (('tax', 'Tax invoices', '1 Tax invoices'),
+          ('other', 'Other receipts', '2 Other receipts'),
+          ('petty', 'Petty cash given', '3 Petty cash'))
+_DOC_LABEL = {'tax_invoice': 'Tax invoice', 'invoice': 'Invoice', 'receipt': 'Receipt'}
+
+
+def _sheet_of(r):
+    """Which part of the VAT download a row belongs to: 'tax' (the VAT claim list), 'other', 'petty'.
+    Rows the AI has not typed (read before 2026-12-18, or not read) count as a tax invoice when they
+    show a supplier TRN and VAT."""
+    if r['kind'] == 'petty':
+        return 'petty'
+    if r.get('doc_type'):
+        return 'tax' if r['doc_type'] == 'tax_invoice' else 'other'
+    return 'tax' if (r.get('supplier_trn') or '').strip() and float(r.get('inv_vat') or 0) > 0 else 'other'
+
+
 def export_xlsx(employee_id, date_from, date_to):
     from openpyxl import Workbook
     from openpyxl.styles import Font
     emp = db.q_one("SELECT name FROM employees WHERE id = %s", (str(employee_id),))
     rows = _export_rows(employee_id, date_from, date_to)
-    wb = Workbook()
-    ws = wb.active
-    ws.title = 'Cash invoices'
-    ws.append([f"Cash purchases - {emp['name'] if emp else employee_id} - {date_from} to {date_to}"])
-    ws['A1'].font = Font(bold=True, size=12)
-    head = ['No.', 'Date', 'Supplier', 'Supplier TRN', 'Invoice no.', 'Billed to', 'Ex-VAT', 'VAT',
-            'Invoice total', 'Amount counted', 'Paid from', 'Site', 'Checked', 'Office note', 'Photos']
-    ws.append(head)
-    for c in ws[2]:
-        c.font = Font(bold=True)
     photos = _photo_ids([r['id'] for r in rows])
-    for n, r in enumerate(rows, 1):
-        ai = r['ai_data'] or {}
-        ws.append([n, r['day'], r['supplier'], r['supplier_trn'], r['invoice_no'], ai.get('billedTo', ''),
-                   _num(r['inv_ex_vat']), _num(r['inv_vat']), _num(r['inv_total']), _num(r['amount']),
-                   _source_label_of(r), r['site'], 'Yes' if r['checked'] else '', r['office_note'],
-                   len(photos.get(r['id'], []))])
-        ws.cell(row=ws.max_row, column=2).number_format = 'dd/mm/yyyy'
-    last = ws.max_row
-    ws.append(['', '', 'TOTAL', '', '', '', f'=SUM(G3:G{last})', f'=SUM(H3:H{last})',
-               f'=SUM(I3:I{last})', f'=SUM(J3:J{last})'])
-    for c in ws[ws.max_row]:
-        c.font = Font(bold=True)
-    for col, width in zip('ABCDEFGHIJKLMNO', (5, 11, 30, 17, 14, 24, 11, 10, 12, 13, 24, 16, 8, 30, 7)):
-        ws.column_dimensions[col].width = width
+    who = emp['name'] if emp else employee_id
+    wb = Workbook()
+    wb.remove(wb.active)
+    bold = Font(bold=True)
+
+    for key, title, _ in SHEETS:
+        ws = wb.create_sheet(title)
+        ws.append([f"{title} - {who} - {date_from} to {date_to}"])
+        ws['A1'].font = Font(bold=True, size=12)
+        part = [r for r in rows if _sheet_of(r) == key]
+        if key == 'petty':
+            ws.append(['No.', 'Date', 'Given to', 'What for', 'Amount', 'Paid from', 'Checked', 'Office note',
+                       'Photos'])
+            for n, r in enumerate(part, 1):
+                ws.append([n, r['day'], r['paid_to'], r['purpose'], _num(r['amount']), _source_label_of(r),
+                           'Yes' if r['checked'] else '', r['office_note'], len(photos.get(r['id'], []))])
+                ws.cell(row=ws.max_row, column=2).number_format = 'dd/mm/yyyy'
+            sums, widths = ('E',), (5, 11, 24, 30, 12, 24, 8, 30, 7)
+        else:
+            ws.append(['No.', 'Date', 'Supplier', 'Supplier TRN', 'Invoice no.', 'Type', 'Category', 'Billed to',
+                       'Ex-VAT', 'VAT', 'Invoice total', 'Amount counted', 'Paid from', 'Site', 'Checked',
+                       'Office note', 'Photos'])
+            for n, r in enumerate(part, 1):
+                ai = r['ai_data'] or {}
+                doc = r['doc_type'] or ai.get('docType')
+                cat = r['category'] or ai.get('category')
+                ws.append([n, r['day'], r['supplier'], r['supplier_trn'], r['invoice_no'],
+                           _DOC_LABEL.get(doc, ''), (cat or '').capitalize(), ai.get('billedTo', ''),
+                           _num(r['inv_ex_vat']), _num(r['inv_vat']), _num(r['inv_total']), _num(r['amount']),
+                           _source_label_of(r), r['site'], 'Yes' if r['checked'] else '', r['office_note'],
+                           len(photos.get(r['id'], []))])
+                ws.cell(row=ws.max_row, column=2).number_format = 'dd/mm/yyyy'
+            sums, widths = ('I', 'J', 'K', 'L'), (5, 11, 30, 17, 14, 12, 11, 24, 11, 10, 12, 13, 24, 16, 8, 30, 7)
+        for c in ws[2]:
+            c.font = bold
+        last = ws.max_row
+        total_row = [''] * len(widths)
+        total_row[2] = 'TOTAL'
+        for col in sums:
+            idx = ord(col) - ord('A')
+            total_row[idx] = f'=SUM({col}3:{col}{last})' if last >= 3 else 0
+        ws.append(total_row)
+        for c in ws[ws.max_row]:
+            c.font = bold
+        for i, width in enumerate(widths):
+            ws.column_dimensions[chr(ord('A') + i)].width = width
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()
 
 
 def export_zip(employee_id, date_from, date_to):
-    """The photos, named so they sort with the Excel list: 001_2026-12-17_Supplier_p1.jpg"""
+    """The photos in three folders, named so they sort with the Excel sheets:
+    1 Tax invoices/001_2026-12-17_Supplier_p1.jpg, ... 3 Petty cash/001_2026-12-18_Mohammed_p1.jpg"""
     rows = _export_rows(employee_id, date_from, date_to)
     out = io.BytesIO()
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_STORED) as z:
-        for n, r in enumerate(rows, 1):
-            supplier = re.sub(r'[^A-Za-z0-9]+', '_', r['supplier'] or 'invoice').strip('_')[:40] or 'invoice'
-            pages = db.q("SELECT data FROM cash_invoice_photos WHERE invoice_id = %s ORDER BY seq, id", (r['id'],))
-            for page, p in enumerate(pages, 1):
-                z.writestr(f"{n:03d}_{r['day']}_{supplier}_p{page}.jpg", bytes(p['data']))
+        for key, _, folder in SHEETS:
+            for n, r in enumerate([r for r in rows if _sheet_of(r) == key], 1):
+                label = r['paid_to'] if key == 'petty' else r['supplier']
+                name = re.sub(r'[^A-Za-z0-9]+', '_', label or 'invoice').strip('_')[:40] or 'invoice'
+                pages = db.q("SELECT data FROM cash_invoice_photos WHERE invoice_id = %s ORDER BY seq, id", (r['id'],))
+                for page, p in enumerate(pages, 1):
+                    z.writestr(f"{folder}/{n:03d}_{r['day']}_{name}_p{page}.jpg", bytes(p['data']))
     return out.getvalue(), len(rows)
 
 
