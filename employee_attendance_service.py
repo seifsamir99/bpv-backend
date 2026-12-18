@@ -79,6 +79,7 @@ def _labour_dict(row, row_index):
         'timeLogEnabled': bool(row.get('time_log_enabled')),
         'crewSheetEnabled': bool(row.get('crew_sheet_enabled')),
         'materialRequestEnabled': bool(row.get('material_request_enabled')),
+        'cashPurchaseEnabled': bool(row.get('cash_purchase_enabled')),
         **_adjustments(row),
     }
 
@@ -96,6 +97,7 @@ def _staff_dict(row, row_index):
         'timeLogEnabled': bool(row.get('time_log_enabled')),
         'crewSheetEnabled': bool(row.get('crew_sheet_enabled')),
         'materialRequestEnabled': bool(row.get('material_request_enabled')),
+        'cashPurchaseEnabled': bool(row.get('cash_purchase_enabled')),
         **_adjustments(row),
     }
 

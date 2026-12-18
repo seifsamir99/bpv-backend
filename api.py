@@ -29,6 +29,7 @@ import statement_extraction
 import lpo_records_service
 import materials_service
 import material_requests_service as material_requests
+import cash_purchase_service as cash_purchase
 import job_order_records_service
 import wps_service
 import accounting_assistant
@@ -1582,6 +1583,243 @@ def set_material_request_access(employee_id):
         return jsonify({'success': True, 'data': result})
     except Exception as e:
         return jsonify({'success': False, 'error': safe_error(e)}), 500
+
+
+# ---------------------------------------------------------------------------
+# Cash Purchases: the cash buyer (Ahmed) photographs each supplier invoice on
+# bpv-checkin /cash/<token> and picks the money it came from (a BPV cheque the
+# office ticked, or cash he recorded); the office sees it on /cash-purchases.
+# Public routes are under /api/cp/<token>. See directives/cash_purchases.md.
+# ---------------------------------------------------------------------------
+
+def _cash_photos_from_request():
+    return [(f.filename or 'photo.jpg', f.read()) for f in request.files.getlist('photos') if f]
+
+
+def _cash_call(fn, *args):
+    """Run a service call; CashError -> 400 with its text, anything else sanitized."""
+    try:
+        return fn(*args), None
+    except cash_purchase.CashError as e:
+        return None, (jsonify({'success': False, 'error': str(e)}), 400)
+    except Exception as e:
+        return None, (jsonify({'success': False, 'error': safe_error(e)}), 500)
+
+
+@app.route('/api/cp/<token>', methods=['GET'])
+def cash_buyer_page(token):
+    buyer = cash_purchase.get_buyer_by_token(token)
+    if buyer is None:
+        return jsonify({'success': False, 'error': 'Link not recognized'}), 404
+    data, err = _cash_call(cash_purchase.buyer_view, buyer)
+    return err or jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/cp/<token>/invoice', methods=['POST'])
+def cash_buyer_invoice(token):
+    buyer = cash_purchase.get_buyer_by_token(token)
+    if buyer is None:
+        return jsonify({'success': False, 'error': 'Link not recognized'}), 404
+    fields = {k: request.form.get(k) for k in ('total', 'sourceId', 'site', 'note')}
+    _, err = _cash_call(cash_purchase.create_invoice, buyer['id'], 'employee', fields, _cash_photos_from_request())
+    if err:
+        return err
+    data, err = _cash_call(cash_purchase.buyer_view, buyer)
+    return err or jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/cp/<token>/invoice/<int:invoice_id>', methods=['DELETE'])
+def cash_buyer_invoice_delete(token, invoice_id):
+    buyer = cash_purchase.get_buyer_by_token(token)
+    if buyer is None:
+        return jsonify({'success': False, 'error': 'Link not recognized'}), 404
+    _, err = _cash_call(cash_purchase.buyer_delete_invoice, buyer, invoice_id)
+    if err:
+        return err
+    data, err = _cash_call(cash_purchase.buyer_view, buyer)
+    return err or jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/cp/<token>/cash', methods=['POST'])
+def cash_buyer_cash(token):
+    buyer = cash_purchase.get_buyer_by_token(token)
+    if buyer is None:
+        return jsonify({'success': False, 'error': 'Link not recognized'}), 404
+    _, err = _cash_call(cash_purchase.add_cash, buyer['id'], 'employee', request.get_json(silent=True) or {})
+    if err:
+        return err
+    data, err = _cash_call(cash_purchase.buyer_view, buyer)
+    return err or jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/cp/<token>/cash/<int:source_id>', methods=['DELETE'])
+def cash_buyer_cash_delete(token, source_id):
+    buyer = cash_purchase.get_buyer_by_token(token)
+    if buyer is None:
+        return jsonify({'success': False, 'error': 'Link not recognized'}), 404
+    _, err = _cash_call(cash_purchase.buyer_delete_cash, buyer, source_id)
+    if err:
+        return err
+    data, err = _cash_call(cash_purchase.buyer_view, buyer)
+    return err or jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/cash-purchases/buyers', methods=['GET'])
+def cash_purchases_buyers():
+    data, err = _cash_call(cash_purchase.buyers)
+    return err or jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/cash-purchases/unchecked-count', methods=['GET'])
+def cash_purchases_unchecked_count():
+    data, err = _cash_call(cash_purchase.unchecked_count)
+    return err or jsonify({'success': True, 'data': {'unchecked': data}})
+
+
+@app.route('/api/cash-purchases/<employee_id>', methods=['GET'])
+def cash_purchases_overview(employee_id):
+    data, err = _cash_call(cash_purchase.overview, employee_id)
+    if err:
+        return err
+    if data is None:
+        return jsonify({'success': False, 'error': 'Employee not found'}), 404
+    return jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/cash-purchases/<employee_id>/invoices', methods=['POST'])
+def cash_purchases_add_invoice(employee_id):
+    """Office types in an invoice (e.g. paper ones from before the app), photo optional."""
+    fields = {k: request.form.get(k) for k in ('total', 'sourceId', 'site', 'note', 'supplier', 'invoiceNo')}
+    data, err = _cash_call(cash_purchase.create_invoice, employee_id, 'office', fields, _cash_photos_from_request())
+    return err or jsonify({'success': True, 'data': {'id': data}})
+
+
+@app.route('/api/cash-purchases/<employee_id>/cash', methods=['POST'])
+def cash_purchases_add_cash(employee_id):
+    data, err = _cash_call(cash_purchase.add_cash, employee_id, 'office', request.get_json(silent=True) or {})
+    return err or jsonify({'success': True, 'data': {'id': data}})
+
+
+@app.route('/api/cash-purchases/<employee_id>/bpv-candidates', methods=['GET'])
+def cash_purchases_bpv_candidates(employee_id):
+    data, err = _cash_call(cash_purchase.bpv_candidates, employee_id, request.args.get('q'))
+    if err:
+        return err
+    if data is None:
+        return jsonify({'success': False, 'error': 'Employee not found'}), 404
+    return jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/cash-purchases/<employee_id>/cheques', methods=['POST'])
+def cash_purchases_add_cheque(employee_id):
+    body = request.get_json(silent=True) or {}
+    data, err = _cash_call(cash_purchase.add_cheque_source, employee_id, body.get('bpvNo'), body.get('chequeNo'),
+                           body.get('amount'), body.get('note') or '')
+    return err or jsonify({'success': True, 'data': {'id': data}})
+
+
+@app.route('/api/cash-purchases/<employee_id>/export.xlsx', methods=['GET'])
+def cash_purchases_export_xlsx(employee_id):
+    a, b = request.args.get('from'), request.args.get('to')
+    data, err = _cash_call(cash_purchase.export_xlsx, employee_id, a, b)
+    if err:
+        return err
+    return send_file(io.BytesIO(data), as_attachment=True, download_name=f"Cash_Invoices_{a}_to_{b}.xlsx",
+                     mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+
+@app.route('/api/cash-purchases/<employee_id>/export.zip', methods=['GET'])
+def cash_purchases_export_zip(employee_id):
+    a, b = request.args.get('from'), request.args.get('to')
+    data, err = _cash_call(cash_purchase.export_zip, employee_id, a, b)
+    if err:
+        return err
+    return send_file(io.BytesIO(data[0]), as_attachment=True, download_name=f"Cash_Invoice_Photos_{a}_to_{b}.zip",
+                     mimetype='application/zip')
+
+
+@app.route('/api/cash-purchases/invoices/<int:invoice_id>', methods=['PUT'])
+def cash_purchases_update_invoice(invoice_id):
+    data, err = _cash_call(cash_purchase.update_invoice, invoice_id, request.get_json(silent=True) or {})
+    if err:
+        return err
+    if data is None:
+        return jsonify({'success': False, 'error': 'Invoice not found'}), 404
+    return jsonify({'success': True})
+
+
+@app.route('/api/cash-purchases/invoices/<int:invoice_id>', methods=['DELETE'])
+def cash_purchases_delete_invoice(invoice_id):
+    data, err = _cash_call(cash_purchase.delete_invoice, invoice_id)
+    if err:
+        return err
+    if not data:
+        return jsonify({'success': False, 'error': 'Invoice not found'}), 404
+    return jsonify({'success': True})
+
+
+@app.route('/api/cash-purchases/invoices/<int:invoice_id>/photos', methods=['POST'])
+def cash_purchases_add_photos(invoice_id):
+    data, err = _cash_call(cash_purchase.add_photos, invoice_id, _cash_photos_from_request())
+    if err:
+        return err
+    if data is None:
+        return jsonify({'success': False, 'error': 'Invoice not found'}), 404
+    return jsonify({'success': True})
+
+
+@app.route('/api/cash-purchases/invoices/<int:invoice_id>/reread', methods=['POST'])
+def cash_purchases_reread(invoice_id):
+    data, err = _cash_call(cash_purchase.reread, invoice_id)
+    if err:
+        return err
+    if data is None:
+        return jsonify({'success': False, 'error': 'Invoice not found'}), 404
+    return jsonify({'success': True})
+
+
+@app.route('/api/cash-purchases/photos/<int:photo_id>', methods=['GET'])
+def cash_purchases_photo(photo_id):
+    data, err = _cash_call(cash_purchase.get_photo, photo_id, request.args.get('thumb') == '1')
+    if err:
+        return err
+    if data is None:
+        return jsonify({'success': False, 'error': 'Photo not found'}), 404
+    resp = send_file(io.BytesIO(data[0]), mimetype=data[1])
+    resp.headers['Cache-Control'] = 'private, max-age=86400'
+    return resp
+
+
+@app.route('/api/cash-purchases/sources/<int:source_id>', methods=['PUT'])
+def cash_purchases_update_source(source_id):
+    data, err = _cash_call(cash_purchase.update_source, source_id, request.get_json(silent=True) or {})
+    if err:
+        return err
+    if not data:
+        return jsonify({'success': False, 'error': 'Not found'}), 404
+    return jsonify({'success': True})
+
+
+@app.route('/api/cash-purchases/sources/<int:source_id>', methods=['DELETE'])
+def cash_purchases_delete_source(source_id):
+    data, err = _cash_call(cash_purchase.delete_source, source_id)
+    if err:
+        return err
+    if not data:
+        return jsonify({'success': False, 'error': 'Not found'}), 404
+    return jsonify({'success': True})
+
+
+@app.route('/api/employees/<employee_id>/cash-purchase', methods=['POST'])
+def set_cash_purchase_access(employee_id):
+    """Office switches one person's cash-purchase link on/off."""
+    enabled = bool((request.get_json(silent=True) or {}).get('enabled'))
+    data, err = _cash_call(cash_purchase.set_access, employee_id, enabled)
+    if err:
+        return err
+    if data is None:
+        return jsonify({'success': False, 'error': 'Employee not found'}), 404
+    return jsonify({'success': True, 'data': data})
 
 
 # ============================================================================

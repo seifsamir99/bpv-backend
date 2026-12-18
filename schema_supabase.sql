@@ -496,6 +496,68 @@ create table if not exists material_request_lines (
 );
 create index if not exists idx_material_request_lines_req on material_request_lines (request_id, seq);
 
+-- Cash Purchases: the cash buyer (Ahmed) photographs each supplier invoice on
+-- bpv-checkin /cash/<token> (short /b/) and picks the money it came from
+-- (execution/migrate_cash_purchases.py, directives/cash_purchases.md).
+-- employees.cash_purchase_enabled is the office's per-person switch for the link.
+-- Balances are DERIVED: left = source amount - its invoices; never stored.
+alter table employees add column if not exists cash_purchase_enabled boolean not null default false;
+
+create table if not exists cash_sources (
+  id          bigint generated always as identity primary key,
+  employee_id text not null,
+  kind        text not null check (kind in ('cheque', 'cash')),
+  bpv_no      text not null default '',             -- cheque: the BPV it is on (keyed with cheque_no;
+  cheque_no   text not null default '',             --   BPV edits re-insert line ids)
+  amount      numeric not null check (amount > 0),  -- cheque: copied from BPV, editable (part of a cheque)
+  source_date date,
+  given_by    text not null default '',             -- cash: who handed it over ('Manager')
+  note        text not null default '',
+  added_by    text not null default 'office' check (added_by in ('office', 'employee')),
+  created_at  timestamptz not null default now()
+);
+create index if not exists idx_cash_sources_employee on cash_sources (employee_id, source_date, id);
+create unique index if not exists uq_cash_sources_cheque
+  on cash_sources (employee_id, bpv_no, cheque_no) where kind = 'cheque';
+
+create table if not exists cash_invoices (
+  id            bigint generated always as identity primary key,
+  employee_id   text not null,
+  source_id     bigint references cash_sources (id) on delete set null,  -- null = office to choose
+  site          text not null default '',
+  note          text not null default '',          -- the buyer's note
+  typed_total   numeric not null default 0,        -- what he typed on the phone (kept as sent)
+  amount        numeric not null default 0,        -- what counts against his money (office may correct)
+  supplier      text not null default '',          -- these and inv_* are read from the photo by Claude,
+  supplier_trn  text not null default '',          --   only filling empty fields, so office edits survive
+  invoice_no    text not null default '',
+  invoice_date  date,
+  inv_ex_vat    numeric,
+  inv_vat       numeric,
+  inv_total     numeric,
+  ai_status     text not null default 'pending' check (ai_status in ('pending', 'done', 'failed', 'skipped')),
+  ai_error      text not null default '',
+  ai_data       jsonb,                              -- the raw read (billedTo, isTaxInvoice, notes); never public
+  checked       boolean not null default false,     -- office ticked it; the buyer can no longer remove it
+  office_note   text not null default '',           -- never shown to the buyer
+  added_by      text not null default 'employee' check (added_by in ('office', 'employee')),
+  created_at    timestamptz not null default now(),
+  updated_at    timestamptz not null default now()
+);
+create index if not exists idx_cash_invoices_employee on cash_invoices (employee_id, created_at desc);
+create index if not exists idx_cash_invoices_source on cash_invoices (source_id);
+
+create table if not exists cash_invoice_photos (
+  id         bigint generated always as identity primary key,
+  invoice_id bigint not null references cash_invoices (id) on delete cascade,
+  seq        int not null default 0,
+  mime       text not null default 'image/jpeg',
+  data       bytea not null,                         -- upright JPEG, at most 1800 px
+  thumb      bytea,                                  -- 240 px
+  created_at timestamptz not null default now()
+);
+create index if not exists idx_cash_invoice_photos_inv on cash_invoice_photos (invoice_id, seq);
+
 -- Job Order history: same pattern as lpo_records, for generate_job_order().
 create table if not exists job_order_records (
   id                     bigint generated always as identity primary key,
