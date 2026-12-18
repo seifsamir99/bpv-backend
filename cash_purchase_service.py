@@ -48,6 +48,8 @@ from psycopg2 import Binary
 import db
 
 MAX_PHOTOS = 6
+DOC_TYPES = ('tax_invoice', 'invoice', 'receipt')
+CATEGORIES = ('materials', 'fuel', 'food', 'tools', 'transport', 'other')
 MAX_PHOTO_BYTES = 15 * 1024 * 1024
 PHOTO_EDGE = 1800
 THUMB_EDGE = 240
@@ -235,13 +237,15 @@ def _invoice_public(r, photos):
         'typedTotal': _num(r['typed_total']), 'amount': _num(r['amount']),
         'supplier': r['supplier'], 'sourceId': r['source_id'], 'sourceLabel': _source_label_of(r),
         'checked': r['checked'], 'photoCount': len(photos),
+        'kind': r['kind'], 'paidTo': r['paid_to'], 'purpose': r['purpose'],
     }
 
 
 def _invoice_office(r, photos, dup_keys):
     inv_total = None if r['inv_total'] is None else float(r['inv_total'])
     ai = r['ai_data'] or {}
-    key = _dup_key(r)
+    petty = r['kind'] == 'petty'
+    key = None if petty else _dup_key(r)
     return {
         **_invoice_public(r, photos),
         'photoIds': photos,
@@ -251,7 +255,9 @@ def _invoice_office(r, photos, dup_keys):
         'aiNotes': ai.get('notes', ''),
         'aiStatus': r['ai_status'], 'aiError': r['ai_error'],
         'officeNote': r['office_note'], 'addedBy': r['added_by'],
-        'mismatch': inv_total is not None and abs(inv_total - float(r['amount'])) > 0.01,
+        'docType': r['doc_type'] or (ai.get('docType') if ai.get('docType') in DOC_TYPES else None),
+        'category': r['category'] or (ai.get('category') if ai.get('category') in CATEGORIES else None),
+        'mismatch': not petty and inv_total is not None and abs(inv_total - float(r['amount'])) > 0.01,
         'duplicate': bool(key and key in dup_keys),
         'updatedAt': _iso_ts(r['updated_at']),
     }
@@ -298,18 +304,28 @@ def _check_source(employee_id, source_id):
     return sid
 
 
+def _check_photos(photos):
+    if len(photos) > MAX_PHOTOS:
+        raise CashError(f'At most {MAX_PHOTOS} photos for one invoice')
+    for _, data in photos:
+        if not data:
+            raise CashError('A photo is empty. Take it again.')
+        if len(data) > MAX_PHOTO_BYTES:
+            raise CashError('A photo is too large')
+
+
+def _insert_photos(cur, invoice_id, shrunk):
+    for seq, (big, thumb) in enumerate(shrunk):
+        cur.execute("""INSERT INTO cash_invoice_photos (invoice_id, seq, mime, data, thumb)
+                       VALUES (%s, %s, 'image/jpeg', %s, %s)""", (invoice_id, seq, Binary(big), Binary(thumb)))
+
+
 def create_invoice(employee_id, added_by, fields, photos):
     """Save one invoice + its photos. photos: [(filename, bytes)]. fields:
     total (required), sourceId (optional), site, note. Starts the AI read."""
     if added_by == 'employee' and not photos:
         raise CashError('Take a photo of the invoice')
-    if len(photos) > MAX_PHOTOS:
-        raise CashError(f'At most {MAX_PHOTOS} photos for one invoice')
-    for name, data in photos:
-        if not data:
-            raise CashError('A photo is empty. Take it again.')
-        if len(data) > MAX_PHOTO_BYTES:
-            raise CashError('A photo is too large')
+    _check_photos(photos)
     total = _money(fields.get('total'))
     sid = _check_source(employee_id, fields.get('sourceId'))
     shrunk = [_shrink(data) for _, data in photos]
@@ -324,14 +340,41 @@ def create_invoice(employee_id, added_by, fields, photos):
                          total, total, added_by, 'pending' if shrunk else 'skipped',
                          _text(fields.get('supplier'), 200), _text(fields.get('invoiceNo'), 80)))
             iid = cur.fetchone()[0]
-            for seq, (big, thumb) in enumerate(shrunk):
-                cur.execute("""INSERT INTO cash_invoice_photos (invoice_id, seq, mime, data, thumb)
-                               VALUES (%s, %s, 'image/jpeg', %s, %s)""", (iid, seq, Binary(big), Binary(thumb)))
+            _insert_photos(cur, iid, shrunk)
             return iid
     iid = db.transaction(write)
     if shrunk:
         start_ai_read(iid)
     return iid
+
+
+def create_petty(employee_id, added_by, fields, photos):
+    """Cash he handed someone at site. No invoice: who got it and what for are required,
+    a photo (a signed paper) is optional. Counts against his money at once; never AI-read."""
+    amount = _money(fields.get('amount'))
+    paid_to = _text(fields.get('paidTo'), 120)
+    if not paid_to:
+        raise CashError('Write who you gave it to')
+    purpose = _text(fields.get('purpose'), 300)
+    if not purpose:
+        raise CashError('Write what it was for')
+    _check_photos(photos)
+    sid = _check_source(employee_id, fields.get('sourceId'))
+    when = _iso_date(fields.get('date')) or date.today()
+    shrunk = [_shrink(data) for _, data in photos]
+
+    def write(conn):
+        with conn.cursor() as cur:
+            cur.execute("""INSERT INTO cash_invoices
+                           (employee_id, source_id, kind, paid_to, purpose, note, typed_total, amount,
+                            invoice_date, added_by, ai_status)
+                           VALUES (%s, %s, 'petty', %s, %s, %s, %s, %s, %s, %s, 'skipped') RETURNING id""",
+                        (str(employee_id), sid, paid_to, purpose, _text(fields.get('note'), 500),
+                         amount, amount, when, added_by))
+            iid = cur.fetchone()[0]
+            _insert_photos(cur, iid, shrunk)
+            return iid
+    return db.transaction(write)
 
 
 def add_cash(employee_id, added_by, fields):
@@ -429,7 +472,20 @@ _INVOICE_FIELDS = {
     'invVat': ('inv_vat', lambda v: _money(v, allow_zero=True, allow_none=True)),
     'invTotal': ('inv_total', lambda v: _money(v, allow_zero=True, allow_none=True)),
     'checked': ('checked', bool),
+    'paidTo': ('paid_to', lambda v: _text(v, 120)),
+    'purpose': ('purpose', lambda v: _text(v, 300)),
+    'docType': ('doc_type', lambda v: _choice(v, DOC_TYPES, 'Bad type')),
+    'category': ('category', lambda v: _choice(v, CATEGORIES, 'Bad category')),
 }
+
+
+def _choice(v, allowed, error):
+    """One of allowed, or '' / None to clear it."""
+    if v in (None, ''):
+        return None
+    if v not in allowed:
+        raise CashError(error)
+    return v
 
 
 def update_invoice(invoice_id, changes):
@@ -665,6 +721,8 @@ _SCHEMA = {
         "invoiceDate": {"type": "string"},
         "billedTo": {"type": "string"},
         "isTaxInvoice": {"type": "boolean"},
+        "docType": {"type": "string", "enum": list(DOC_TYPES)},
+        "category": {"type": "string", "enum": list(CATEGORIES)},
         "subtotalExVat": {"type": "number"},
         "vat": {"type": "number"},
         "total": {"type": "number"},
@@ -672,6 +730,7 @@ _SCHEMA = {
         "notes": {"type": "string"},
     },
     "required": ["supplierName", "supplierTrn", "invoiceNo", "invoiceDate", "billedTo", "isTaxInvoice",
+                 "docType", "category",
                  "subtotalExVat", "vat", "total", "amountsReadable", "notes"],
     "additionalProperties": False,
 }
@@ -687,6 +746,11 @@ Transcribe exactly as printed; these figures go into our VAT records.
 - invoiceDate: YYYY-MM-DD. UAE invoices write dates day-first (05/11/2026 = 2026-11-05). "" if none.
 - billedTo: the customer name written on the invoice ("" if blank or just "Cash").
 - isTaxInvoice: true only if the document says "Tax Invoice" and shows VAT.
+- docType: "tax_invoice" only if it says Tax Invoice and shows the supplier's TRN and VAT; "receipt" for \
+till slips, fuel and food receipts and cash memos; "invoice" for any other invoice or bill.
+- category: what was bought. "materials" (building, electrical, plumbing, paint and other site materials), \
+"fuel", "food" (meals, drinks, water), "tools" (tools and equipment), "transport" (taxi, delivery, \
+parking, tolls), "other".
 - subtotalExVat, vat, total: the invoice's own final figures in AED, after any discount. \
 If no VAT is shown, vat = 0 and subtotalExVat = total. If the supplier takes a discount or round-off \
 AFTER VAT, total is the final amount payable and vat is what is printed.
@@ -790,16 +854,23 @@ def _ai_read(invoice_id):
                     inv_ex_vat   = COALESCE(inv_ex_vat, %s),
                     inv_vat      = COALESCE(inv_vat, %s),
                     inv_total    = COALESCE(inv_total, %s),
+                    doc_type     = COALESCE(doc_type, %s),
+                    category     = COALESCE(category, %s),
                     ai_data = %s, ai_status = 'done', ai_error = ''
                   WHERE id = %s""",
                (_text(data.get('supplierName'), 200), re.sub(r'\D', '', str(data.get('supplierTrn') or ''))[:20],
                 _text(data.get('invoiceNo'), 80), inv_date, money('subtotalExVat'), money('vat'), money('total'),
+                data.get('docType') if data.get('docType') in DOC_TYPES else None,
+                data.get('category') if data.get('category') in CATEGORIES else None,
                 json.dumps(data), invoice_id))
 
 
 def reread(invoice_id):
-    if not db.q_one("SELECT 1 FROM cash_invoices WHERE id = %s", (int(invoice_id),)):
+    row = db.q_one("SELECT kind FROM cash_invoices WHERE id = %s", (int(invoice_id),))
+    if row is None:
         return None
+    if row['kind'] == 'petty':
+        raise CashError('Petty cash has no invoice to read')
     db.execute("UPDATE cash_invoices SET ai_status = 'pending', ai_error = '' WHERE id = %s", (int(invoice_id),))
     start_ai_read(int(invoice_id))
     return True

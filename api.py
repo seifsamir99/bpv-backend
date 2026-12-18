@@ -1628,6 +1628,20 @@ def cash_buyer_invoice(token):
     return err or jsonify({'success': True, 'data': data})
 
 
+@app.route('/api/cp/<token>/petty', methods=['POST'])
+def cash_buyer_petty(token):
+    """Cash he handed someone at site (no invoice); photo optional."""
+    buyer = cash_purchase.get_buyer_by_token(token)
+    if buyer is None:
+        return jsonify({'success': False, 'error': 'Link not recognized'}), 404
+    fields = {k: request.form.get(k) for k in ('amount', 'paidTo', 'purpose', 'sourceId', 'date', 'note')}
+    _, err = _cash_call(cash_purchase.create_petty, buyer['id'], 'employee', fields, _cash_photos_from_request())
+    if err:
+        return err
+    data, err = _cash_call(cash_purchase.buyer_view, buyer)
+    return err or jsonify({'success': True, 'data': data})
+
+
 @app.route('/api/cp/<token>/invoice/<int:invoice_id>', methods=['DELETE'])
 def cash_buyer_invoice_delete(token, invoice_id):
     buyer = cash_purchase.get_buyer_by_token(token)

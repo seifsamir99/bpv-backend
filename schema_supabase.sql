@@ -540,6 +540,14 @@ create table if not exists cash_invoices (
   ai_data       jsonb,                              -- the raw read (billedTo, isTaxInvoice, notes); never public
   checked       boolean not null default false,     -- office ticked it; the buyer can no longer remove it
   office_note   text not null default '',           -- never shown to the buyer
+  kind          text not null default 'invoice'     -- 'petty' = cash he handed someone at site, no invoice
+                constraint ck_cash_invoices_kind check (kind in ('invoice', 'petty')),
+  paid_to       text not null default '',           -- petty: who got the cash
+  purpose       text not null default '',           -- petty: what it was for
+  doc_type      text constraint ck_cash_invoices_doc_type
+                check (doc_type is null or doc_type in ('tax_invoice', 'invoice', 'receipt')),
+  category      text constraint ck_cash_invoices_category
+                check (category is null or category in ('materials', 'fuel', 'food', 'tools', 'transport', 'other')),
   added_by      text not null default 'employee' check (added_by in ('office', 'employee')),
   created_at    timestamptz not null default now(),
   updated_at    timestamptz not null default now()
