@@ -25,6 +25,7 @@ import supplier_ledger_service as supplier_ledger
 import project_service as project_svc
 import client_invoices_service as client_invoices
 import cheque_release_service as cheque_release
+import cheque_signature_service as cheque_signature
 import statement_extraction
 import lpo_records_service
 import materials_service
@@ -659,6 +660,37 @@ def cheque_release_public_set(token):
         result = cheque_release.set_released(
             body.get('kind'), body.get('bpvNo'), body.get('chequeNo'), body['released'])
         return jsonify({'success': True, 'data': result})
+    except LookupError as e:
+        return jsonify({'success': False, 'error': str(e)}), 404
+    except ValueError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": safe_error(e)}), 500
+
+
+# ============================================================================
+# CHEQUE SIGNATURES (office only: has the manager signed the cheque yet?)
+# See directives/cheque_signatures.md
+# ============================================================================
+
+@app.route('/api/cheque-signature/unsigned', methods=['GET'])
+def cheque_signature_unsigned():
+    try:
+        return jsonify({'success': True, 'data': cheque_signature.unsigned()})
+    except Exception as e:
+        return jsonify({"success": False, "error": safe_error(e)}), 500
+
+
+@app.route('/api/cheque-signature', methods=['PUT'])
+def cheque_signature_set():
+    body = request.json or {}
+    if not isinstance(body.get('signed'), bool):
+        return jsonify({'success': False, 'error': 'signed must be true or false'}), 400
+    if not isinstance(body.get('items'), list):
+        return jsonify({'success': False, 'error': 'items must be a list'}), 400
+    try:
+        n = cheque_signature.set_signed(body['items'], body['signed'])
+        return jsonify({'success': True, 'data': {'count': n, 'signed': body['signed']}})
     except LookupError as e:
         return jsonify({'success': False, 'error': str(e)}), 404
     except ValueError as e:
