@@ -31,6 +31,7 @@ import lpo_records_service
 import materials_service
 import material_requests_service as material_requests
 import cash_purchase_service as cash_purchase
+import delivery_order_service as delivery_orders
 import job_order_records_service
 import wps_service
 import accounting_assistant
@@ -1871,6 +1872,127 @@ def set_cash_purchase_access(employee_id):
     if data is None:
         return jsonify({'success': False, 'error': 'Employee not found'}), 404
     return jsonify({'success': True, 'data': data})
+
+
+# ---------------------------------------------------------------------------
+# Delivery Orders: suppliers' signed delivery notes. The office uploads scans on
+# /delivery-orders; site engineers photograph one at bpv-checkin /do/<token>.
+# Checked ones count as delivered against their LPO. Public routes are under
+# /api/do/<token>. See directives/delivery_orders.md.
+# ---------------------------------------------------------------------------
+
+def _do_uploads(field):
+    return [(f.filename or 'scan', f.read()) for f in request.files.getlist(field) if f]
+
+
+def _do_result(data, err, missing='Delivery order not found'):
+    """DeliveryError is a CashError, so _cash_call already words it; falsy = not there."""
+    if err:
+        return err
+    if data is None or data is False:
+        return jsonify({'success': False, 'error': missing}), 404
+    return jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/do/<token>', methods=['GET'])
+def delivery_engineer_page(token):
+    engineer = delivery_orders.get_engineer_by_token(token)
+    if engineer is None:
+        return jsonify({'success': False, 'error': 'Link not recognized'}), 404
+    return _do_result(*_cash_call(delivery_orders.engineer_view, engineer))
+
+
+@app.route('/api/do/<token>', methods=['POST'])
+def delivery_engineer_send(token):
+    engineer = delivery_orders.get_engineer_by_token(token)
+    if engineer is None:
+        return jsonify({'success': False, 'error': 'Link not recognized'}), 404
+    fields = {k: request.form.get(k) for k in ('site', 'note')}
+    _, err = _cash_call(delivery_orders.create_from_phone, engineer, fields, _do_uploads('photos'))
+    return err or _do_result(*_cash_call(delivery_orders.engineer_view, engineer))
+
+
+@app.route('/api/do/<token>/<int:order_id>', methods=['DELETE'])
+def delivery_engineer_delete(token, order_id):
+    engineer = delivery_orders.get_engineer_by_token(token)
+    if engineer is None:
+        return jsonify({'success': False, 'error': 'Link not recognized'}), 404
+    _, err = _cash_call(delivery_orders.engineer_delete, engineer, order_id)
+    return err or _do_result(*_cash_call(delivery_orders.engineer_view, engineer))
+
+
+@app.route('/api/delivery-orders', methods=['GET'])
+def delivery_orders_list():
+    return _do_result(*_cash_call(delivery_orders.list_all))
+
+
+@app.route('/api/delivery-orders/unchecked', methods=['GET'])
+def delivery_orders_unchecked():
+    return _do_result(*_cash_call(delivery_orders.unchecked))
+
+
+@app.route('/api/delivery-orders/by-lpo', methods=['GET'])
+def delivery_orders_by_lpo():
+    return _do_result(*_cash_call(delivery_orders.by_lpo))
+
+
+@app.route('/api/delivery-orders/upload', methods=['POST'])
+def delivery_orders_upload():
+    return _do_result(*_cash_call(delivery_orders.upload, _do_uploads('files')))
+
+
+@app.route('/api/delivery-orders/match', methods=['POST'])
+def delivery_orders_match():
+    """{lpoNumber, lines} -> that LPO's lines, with a match or suggestion per item. Saves nothing."""
+    body = request.get_json(silent=True) or {}
+    return _do_result(*_cash_call(delivery_orders.match, body.get('lpoNumber'), body.get('lines')))
+
+
+@app.route('/api/delivery-orders/lpo-closed', methods=['PUT'])
+def delivery_orders_lpo_closed():
+    """{lpoNumber, closed}: the office says nothing more is coming on this LPO (or undoes it)."""
+    body = request.get_json(silent=True) or {}
+    return _do_result(*_cash_call(delivery_orders.set_lpo_closed, str(body.get('lpoNumber') or ''),
+                                  bool(body.get('closed'))), missing='LPO not found')
+
+
+@app.route('/api/delivery-orders/<int:order_id>', methods=['PUT'])
+def delivery_orders_update(order_id):
+    try:
+        return _do_result(delivery_orders.update(order_id, request.get_json(silent=True) or {}), None)
+    except delivery_orders.NeedsConfirm as e:
+        return jsonify({'success': False, 'error': str(e), 'needsConfirm': True}), 409
+    except delivery_orders.DeliveryError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except Exception as e:
+        return jsonify({'success': False, 'error': safe_error(e)}), 500
+
+
+@app.route('/api/delivery-orders/<int:order_id>', methods=['DELETE'])
+def delivery_orders_delete(order_id):
+    return _do_result(*_cash_call(delivery_orders.delete, order_id))
+
+
+@app.route('/api/delivery-orders/<int:order_id>/reread', methods=['POST'])
+def delivery_orders_reread(order_id):
+    return _do_result(*_cash_call(delivery_orders.reread, order_id))
+
+
+@app.route('/api/delivery-orders/pages/<int:page_id>', methods=['GET'])
+def delivery_orders_page(page_id):
+    data, err = _cash_call(delivery_orders.get_page, page_id, request.args.get('thumb') == '1')
+    if err or data is None:
+        return _do_result(data, err, missing='Page not found')
+    resp = send_file(io.BytesIO(data[0]), mimetype=data[1])
+    resp.headers['Cache-Control'] = 'private, max-age=86400'
+    return resp
+
+
+@app.route('/api/employees/<employee_id>/delivery-order', methods=['POST'])
+def set_delivery_order_access(employee_id):
+    """Office switches one person's delivery-order link on/off."""
+    enabled = bool((request.get_json(silent=True) or {}).get('enabled'))
+    return _do_result(*_cash_call(delivery_orders.set_access, employee_id, enabled), missing='Employee not found')
 
 
 # ============================================================================
