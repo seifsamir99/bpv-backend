@@ -149,7 +149,7 @@ SESSION_COOKIE = 'newell_session'
 _OPEN_ROUTES = ('/api/health', '/api/auth/login', '/api/auth/logout', '/api/auth/session', '/api/auth/setup/<token>')
 _OPEN_PREFIXES = ('/api/checkin/<token>', '/api/crew/<token>', '/api/mr/<token>', '/api/cp/<token>',
                   '/api/do/<token>', '/api/cheque-release/public/<token>')
-# The open routes above that belong to one person. Once that person has a password,
+# The open routes above that belong to one person. If that person has a staff page,
 # the link alone is refused and their own login is needed as well (_link_refusal).
 _PERSON_LINKS = tuple(p for p in _OPEN_PREFIXES if not p.startswith('/api/cheque-release/'))
 
@@ -201,6 +201,7 @@ def _link_refusal():
         return jsonify({'success': False, 'error': 'This link belongs to someone else.'}), 403
     if _from_another_site():
         return jsonify({'success': False, 'error': 'Open the page again and retry.'}), 403
+    g.has_staff_page = True
     return None
 
 
@@ -231,6 +232,8 @@ def _login_gate():
 def _no_shared_cache(resp):
     """Nothing here may be kept by a cache between the server and the browser."""
     resp.headers.setdefault('Cache-Control', 'private, no-store')
+    if g.get('has_staff_page'):             # an old link then goes to /my (linkApi in bpv-checkin)
+        resp.headers['X-Staff-Page'] = '1'
     return resp
 
 

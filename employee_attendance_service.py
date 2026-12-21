@@ -76,6 +76,7 @@ def _labour_dict(row, row_index):
         'type': row['type'] or 'Labour',
         'rowIndex': row_index, 'sheetType': 'labour',
         'checkinToken': row.get('checkin_token'),
+        'staffPage': bool(row.get('staff_page')),      # has a login on bpv-checkin /my
         'timeLogEnabled': bool(row.get('time_log_enabled')),
         'crewSheetEnabled': bool(row.get('crew_sheet_enabled')),
         'materialRequestEnabled': bool(row.get('material_request_enabled')),
@@ -95,6 +96,7 @@ def _staff_dict(row, row_index):
         'type': row['type'] or 'Staff',
         'rowIndex': row_index, 'sheetType': 'staff',
         'checkinToken': row.get('checkin_token'),
+        'staffPage': bool(row.get('staff_page')),      # has a login on bpv-checkin /my
         'timeLogEnabled': bool(row.get('time_log_enabled')),
         'crewSheetEnabled': bool(row.get('crew_sheet_enabled')),
         'materialRequestEnabled': bool(row.get('material_request_enabled')),
@@ -110,7 +112,8 @@ class EmployeeAttendanceService:
 
     def get_employees(self, emp_type=None):
         # One round-trip; partition labour/staff in Python (labour listed first)
-        rows = db.q(f"SELECT * FROM employees ORDER BY {_ID_ORDER}")
+        rows = db.q(f"""SELECT *, EXISTS (SELECT 1 FROM app_users u WHERE u.employee_id = employees.id) AS staff_page
+                        FROM employees ORDER BY {_ID_ORDER}""")
         labour = [r for r in rows if (r['type'] or '').lower() != 'staff']
         staff = [r for r in rows if (r['type'] or '').lower() == 'staff']
         employees = []
