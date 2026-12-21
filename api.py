@@ -4,7 +4,7 @@ Provides REST endpoints for frontend to interact with Google Sheets backend
 """
 
 import re
-from flask import Flask, request, jsonify, send_file, Response
+from flask import Flask, g, request, jsonify, send_file, Response
 from flask_cors import CORS
 from werkzeug.exceptions import HTTPException
 from googleapiclient.errors import HttpError
@@ -32,6 +32,8 @@ import materials_service
 import material_requests_service as material_requests
 import cash_purchase_service as cash_purchase
 import delivery_order_service as delivery_orders
+import auth_service as auth
+import payslip_service as payslips
 import job_order_records_service
 import wps_service
 import accounting_assistant
@@ -135,6 +137,323 @@ def _time_entry_json_public(row):
 @app.route('/api/health', methods=['GET'])
 def health_check():
     return jsonify({"status": "healthy", "timestamp": datetime.now().isoformat()})
+
+
+# ============================================================================
+# LOGIN (auth_service.py, directives/logins_and_staff_page.md)
+# Closed by default: a new route needs an office login unless its URL is added
+# to _OPEN_ROUTES here. Every open route below carries its own secret token.
+# ============================================================================
+
+SESSION_COOKIE = 'newell_session'
+_OPEN_ROUTES = ('/api/health', '/api/auth/login', '/api/auth/logout', '/api/auth/session', '/api/auth/setup/<token>')
+_OPEN_PREFIXES = ('/api/checkin/<token>', '/api/crew/<token>', '/api/mr/<token>', '/api/cp/<token>',
+                  '/api/do/<token>', '/api/cheque-release/public/<token>')
+
+
+# AI calls that can take longer than the 120 seconds Vercel waits: these may come
+# straight to this server with a one-time ticket instead of the cookie.
+_SLOW_ROUTES = ('/api/chat', '/api/supplier-ledger/extract', '/api/lpo-gen/extract', '/api/job-order/extract',
+                '/api/credit-form/analyze')
+
+
+def _access_of(rule):
+    """Who may call a route: 'open', 'staff', 'owner' or 'office' (office + owner)."""
+    if rule in _OPEN_ROUTES or any(rule == p or rule.startswith(p + '/') for p in _OPEN_PREFIXES):
+        return 'open'
+    if rule == '/api/me' or rule.startswith('/api/me/'):
+        return 'staff'
+    if rule == '/api/users' or rule.startswith('/api/users/'):
+        return 'owner'
+    return 'office'
+
+
+def _from_another_site():
+    """True when a browser says some other website is making this call. The cookie is
+    SameSite=Lax as well; this is the second lock on anything that changes data."""
+    if request.method in ('GET', 'HEAD', 'OPTIONS'):
+        return False
+    site = request.headers.get('Sec-Fetch-Site')
+    if site:
+        return site not in ('same-origin', 'none')
+    origin = request.headers.get('Origin')
+    if not origin:
+        return False
+    host = origin.split('://', 1)[-1]
+    return host not in (request.host, request.headers.get('X-Forwarded-Host', ''),
+                        'bpv-frontend.vercel.app', 'bpv-checkin.vercel.app', 'localhost:3000', 'localhost:3010')
+
+
+@app.before_request
+def _login_gate():
+    g.user = None
+    if request.method == 'OPTIONS' or request.url_rule is None:     # CORS preflight / 404
+        return None
+    access = _access_of(request.url_rule.rule)
+    if access == 'open':
+        return None
+    ticket = request.headers.get('X-Ticket') if request.url_rule.rule in _SLOW_ROUTES else None
+    g.user = auth.use_ticket(ticket) if ticket else auth.user_of(request.cookies.get(SESSION_COOKIE))
+    role = g.user['role'] if g.user else None
+    if access == 'office' and not auth.login_required():
+        return None
+    if role is None:
+        return jsonify({'success': False, 'error': 'Log in to continue.', 'login': True}), 401
+    allowed = {'office': ('office', 'owner'), 'owner': ('owner',), 'staff': ('staff',)}[access]
+    if role not in allowed:
+        return jsonify({'success': False, 'error': 'Your login does not open this.'}), 403
+    if not ticket and _from_another_site():
+        return jsonify({'success': False, 'error': 'Open the page again and retry.'}), 403
+    return None
+
+
+@app.after_request
+def _no_shared_cache(resp):
+    """Nothing here may be kept by a cache between the server and the browser."""
+    resp.headers.setdefault('Cache-Control', 'private, no-store')
+    return resp
+
+
+def _with_session(payload, token):
+    resp = jsonify({'success': True, 'data': payload})
+    local = request.host.split(':')[0] in ('localhost', '127.0.0.1')
+    resp.set_cookie(SESSION_COOKIE, token, max_age=auth.SESSION_DAYS * 86400, httponly=True,
+                    secure=not local, samesite='Lax', path='/api')
+    return resp
+
+
+def _auth_call(fn, *args, **kw):
+    """-> (result, None) or (None, error reply)"""
+    try:
+        return fn(*args, **kw), None
+    except auth.AuthError as e:
+        return None, (jsonify({'success': False, 'error': str(e)}), e.status)
+    except Exception as e:
+        app.logger.error('login error: %s', e, exc_info=True)
+        return None, (jsonify({'success': False, 'error': 'Something went wrong. Try again.'}), 500)
+
+
+@app.route('/api/auth/session', methods=['GET'])
+def auth_session():
+    """Who is logged in on this device, and whether a login is needed at all."""
+    token = request.cookies.get(SESSION_COOKIE)
+    user = auth.user_of(token)
+    data = {'user': user, 'required': auth.login_required()}
+    if user is None:
+        return jsonify({'success': True, 'data': data})
+    auth.extend(token)
+    return _with_session(data, token)
+
+
+@app.route('/api/auth/login', methods=['POST'])
+def auth_login():
+    if _from_another_site():
+        return jsonify({'success': False, 'error': 'Open the page again and retry.'}), 403
+    body = request.get_json(silent=True) or {}
+    done, err = _auth_call(auth.login, body.get('username'), body.get('password'), body.get('app'))
+    return err or _with_session({'user': done[0]}, done[1])
+
+
+@app.route('/api/auth/logout', methods=['POST'])
+def auth_logout():
+    auth.end_session(request.cookies.get(SESSION_COOKIE))
+    resp = jsonify({'success': True})
+    resp.delete_cookie(SESSION_COOKIE, path='/api')
+    return resp
+
+
+@app.route('/api/auth/setup/<token>', methods=['GET'])
+def auth_setup_info(token):
+    info, err = _auth_call(auth.setup_info, token)
+    if err:
+        return err
+    if info is None:
+        return jsonify({'success': False, 'error':
+                        'This link has expired or was already used. Ask the office for a new one.'}), 404
+    return jsonify({'success': True, 'data': {k: info[k] for k in ('username', 'name', 'role', 'language')}})
+
+
+@app.route('/api/auth/setup/<token>', methods=['POST'])
+def auth_setup_finish(token):
+    if _from_another_site():
+        return jsonify({'success': False, 'error': 'Open the page again and retry.'}), 403
+    done, err = _auth_call(auth.finish_setup, token, (request.get_json(silent=True) or {}).get('password'))
+    return err or _with_session({'user': done[0]}, done[1])
+
+
+@app.route('/api/auth/ticket', methods=['POST'])
+def auth_ticket():
+    return jsonify({'success': True, 'data': {'ticket': auth.make_ticket(g.user) if g.user else None}})
+
+
+# --- /users: the owner adds and removes people -------------------------------
+
+@app.route('/api/users', methods=['GET'])
+def users_list():
+    data, err = _auth_call(auth.list_users)
+    return err or jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/users', methods=['POST'])
+def users_create():
+    """-> {user, setupToken}. The token is shown once, as the person's link."""
+    b = request.get_json(silent=True) or {}
+    done, err = _auth_call(auth.create_user, b.get('role'), b.get('username'), b.get('name'),
+                           b.get('employeeId'), b.get('language') or 'en')
+    return err or jsonify({'success': True, 'data': {'user': done[0], 'setupToken': done[1]}})
+
+
+@app.route('/api/users/<int:user_id>/link', methods=['POST'])
+def users_new_link(user_id):
+    token, err = _auth_call(auth.new_link, user_id)
+    return err or jsonify({'success': True, 'data': {'setupToken': token}})
+
+
+@app.route('/api/users/<int:user_id>', methods=['PUT'])
+def users_update(user_id):
+    b = request.get_json(silent=True) or {}
+    if 'active' in b:
+        _, err = _auth_call(auth.set_active, user_id, bool(b['active']), g.user['id'])
+        if err:
+            return err
+    if 'language' in b:
+        _, err = _auth_call(auth.set_language, user_id, b['language'])
+        if err:
+            return err
+    return jsonify({'success': True})
+
+
+# --- Payslips: the office publishes, from the Payroll page --------------------
+
+def _payslip_period(src):
+    """The API's month is 0-indexed like the rest of payroll; payslip_service counts 1-12."""
+    try:
+        year, month = int(src.get('year')), int(src.get('month')) + 1
+    except (TypeError, ValueError):
+        return None
+    return (year, month) if 1 <= month <= 12 and 2000 <= year <= 2100 else None
+
+
+def _payslip_pdf(slip, year, month):
+    if slip is None:
+        return jsonify({'success': False, 'error': 'Payslip not found'}), 404
+    period = payslips.period_name(year, month)
+    resp = _send_project_pdf(lambda p: pdf_gen.generate_payslip(slip, period, p),
+                             'Payslip %s - %s' % (slip['name'], period), inline=request.args.get('inline') == '1')
+    if not isinstance(resp, tuple):
+        resp.headers['Cache-Control'] = 'private, no-store'
+    return resp
+
+
+def _payslip_call(fn, *args):
+    try:
+        return fn(*args), None
+    except payslips.PayslipError as e:
+        return None, (jsonify({'success': False, 'error': str(e)}), 400)
+    except Exception as e:
+        return None, (jsonify({'success': False, 'error': safe_error(e)}), 500)
+
+
+@app.route('/api/payslips', methods=['GET'])
+def payslips_month():
+    period = _payslip_period(request.args)
+    if not period:
+        return jsonify({'success': False, 'error': 'Missing or bad month/year'}), 400
+    data, err = _payslip_call(payslips.month_view, *period)
+    return err or jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/payslips/publish', methods=['POST'])
+def payslips_publish():
+    body = request.get_json(silent=True) or {}
+    period = _payslip_period(body)
+    if not period:
+        return jsonify({'success': False, 'error': 'Missing or bad month/year'}), 400
+    n, err = _payslip_call(payslips.publish, *period, body.get('employeeIds'), g.user['name'] if g.user else '')
+    return err or jsonify({'success': True, 'data': {'published': n}})
+
+
+@app.route('/api/payslips/unpublish', methods=['POST'])
+def payslips_unpublish():
+    body = request.get_json(silent=True) or {}
+    period = _payslip_period(body)
+    if not period:
+        return jsonify({'success': False, 'error': 'Missing or bad month/year'}), 400
+    ok, err = _payslip_call(payslips.unpublish, *period, body.get('employeeId'))
+    return err or jsonify({'success': True, 'data': {'removed': ok}})
+
+
+@app.route('/api/payslips/<employee_id>/preview', methods=['GET'])
+def payslips_preview(employee_id):
+    """What the payslip will look like if published now, from the saved payroll."""
+    period = _payslip_period(request.args)
+    if not period:
+        return jsonify({'success': False, 'error': 'Missing or bad month/year'}), 400
+    fig, err = _payslip_call(payslips.current, *period, [employee_id])
+    return err or _payslip_pdf(fig.get(employee_id), *period)
+
+
+# --- /api/me: the staff page. The person always comes from the login, never
+# from the request, so one login can never ask for another person's data. ------
+
+def _me():
+    return pgdb.q_one("SELECT * FROM employees WHERE id = %s", (g.user['employeeId'],))
+
+
+@app.route('/api/me', methods=['GET'])
+def me_page():
+    emp = _me()
+    if emp is None:
+        return jsonify({'success': False, 'error': 'Ask the office: this login has no employee.'}), 404
+    pay, err = _payslip_call(payslips.own_view, emp['id'])
+    if err:
+        return err
+    token = emp['checkin_token']
+    links = {name: token for name, on in (
+        ('checkin', emp['time_log_enabled']), ('crew', emp['crew_sheet_enabled']),
+        ('materials', emp['material_request_enabled']), ('deliveries', emp['delivery_order_enabled']),
+        ('cash', emp['cash_purchase_enabled'])) if on and token}
+    inv = None
+    if not emp['cash_purchase_enabled']:        # a cash buyer keeps his own page (/b/<token>)
+        inv, err = _cash_call(cash_purchase.staff_view, emp)
+        if err:
+            return err
+    return jsonify({'success': True, 'data': {'name': g.user['name'], 'language': g.user['language'],
+                                              'pay': pay, 'links': links, 'invoices': inv}})
+
+
+@app.route('/api/me/payslips/<int:year>/<int:month>', methods=['GET'])
+def me_payslip(year, month):
+    """month is 1-12 here."""
+    slip, err = _payslip_call(payslips.get, g.user['employeeId'], year, month)
+    return err or _payslip_pdf(slip, year, month)
+
+
+@app.route('/api/me/invoices', methods=['POST'])
+def me_invoice_add():
+    emp = _me()
+    if emp is None or emp['cash_purchase_enabled']:
+        return jsonify({'success': False, 'error': 'Send invoices from your purchases page.'}), 400
+    fields = {k: request.form.get(k) for k in ('total', 'site', 'note', 'paidBy')}
+    if fields['paidBy'] not in ('me', 'supplier'):
+        return jsonify({'success': False, 'error': 'Choose who paid'}), 400
+    if fields['site'] not in labour_log.list_sites():
+        return jsonify({'success': False, 'error': 'Choose the site'}), 400
+    _, err = _cash_call(cash_purchase.create_invoice, emp['id'], 'employee', fields, _cash_photos_from_request())
+    if err:
+        return err
+    data, err = _cash_call(cash_purchase.staff_view, emp)
+    return err or jsonify({'success': True, 'data': data})
+
+
+@app.route('/api/me/invoices/<int:invoice_id>', methods=['DELETE'])
+def me_invoice_delete(invoice_id):
+    person = {'id': g.user['employeeId']}
+    _, err = _cash_call(cash_purchase.buyer_delete_invoice, person, invoice_id)
+    if err:
+        return err
+    data, err = _cash_call(cash_purchase.staff_view, person)
+    return err or jsonify({'success': True, 'data': data})
 
 
 # ============================================================================
@@ -3603,7 +3922,7 @@ def checkin_set_status(token):
 
 
 # Office Time Log edits (status, manual check-in, time edits, reset) are
-# limited to the owner's own devices. There is no login system, so this is a
+# limited to the owner: the owner's login, or (from before there were logins) a
 # shared secret: TIME_LOG_ADMIN_KEY in the env, saved once in the owner's
 # browser by opening /time-log?admin=<key>, and sent as X-Admin-Key. Fails
 # closed — with the env var unset, nobody can edit. Reading stays open, and
@@ -3612,6 +3931,8 @@ def checkin_set_status(token):
 def _is_time_log_admin():
     expected = os.getenv('TIME_LOG_ADMIN_KEY') or ''
     given = request.headers.get('X-Admin-Key') or ''
+    if g.user and g.user['role'] == 'owner':
+        return True
     return bool(expected) and hmac.compare_digest(given, expected)
 
 

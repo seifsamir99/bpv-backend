@@ -28,6 +28,12 @@ date) is read by Claude in a background thread after upload, never blocks the
 upload, and only fills fields that are still empty, so office edits survive a
 re-read. It only works where the Anthropic key is valid (Railway).
 
+Staff page (2026-12-21): Mahmoud Ossama, Eng. Nasr and Mohamed Emad send invoices
+from their own login (/api/me/invoices), with the same tables. They hold no company
+cash: what they paid themselves is owed back to them (spent - given), and the office
+records a repayment as cash given. An invoice the supplier handed them is
+kind='supplier': filed for the copy and the VAT, never counted as money.
+
 Access: the person's own checkin_token, gated on employees.cash_purchase_enabled
 (switched per person on /employees), same as Material Requests. The public side
 never sees office notes or the AI's raw output.
@@ -194,7 +200,8 @@ def _sources(employee_id):
 
 def _totals(employee_id, sources):
     given = sum(float(s['amount']) for s in sources)
-    spent = float(db.q_one("SELECT COALESCE(SUM(amount), 0) AS t FROM cash_invoices WHERE employee_id = %s",
+    spent = float(db.q_one("SELECT COALESCE(SUM(amount), 0) AS t FROM cash_invoices "
+                           "WHERE employee_id = %s AND kind <> 'supplier'",
                            (str(employee_id),))['t'])
     return {'given': _num(given), 'spent': _num(spent), 'withHim': _num(given - spent)}
 
@@ -257,7 +264,7 @@ def _invoice_office(r, photos, dup_keys):
         'officeNote': r['office_note'], 'addedBy': r['added_by'],
         'docType': r['doc_type'] or (ai.get('docType') if ai.get('docType') in DOC_TYPES else None),
         'category': r['category'] or (ai.get('category') if ai.get('category') in CATEGORIES else None),
-        'mismatch': not petty and inv_total is not None and abs(inv_total - float(r['amount'])) > 0.01,
+        'mismatch': r['kind'] == 'invoice' and inv_total is not None and abs(inv_total - float(r['amount'])) > 0.01,
         'duplicate': bool(key and key in dup_keys),
         'updatedAt': _iso_ts(r['updated_at']),
     }
@@ -322,21 +329,23 @@ def _insert_photos(cur, invoice_id, shrunk):
 
 def create_invoice(employee_id, added_by, fields, photos):
     """Save one invoice + its photos. photos: [(filename, bytes)]. fields:
-    total (required), sourceId (optional), site, note. Starts the AI read."""
+    total (required), sourceId (optional), site, note. Starts the AI read.
+    paidBy='supplier': an invoice the supplier handed him, nothing paid: no total, no money source."""
+    from_supplier = fields.get('paidBy') == 'supplier'
     if added_by == 'employee' and not photos:
         raise CashError('Take a photo of the invoice')
     _check_photos(photos)
-    total = _money(fields.get('total'))
-    sid = _check_source(employee_id, fields.get('sourceId'))
+    total = 0 if from_supplier else _money(fields.get('total'))
+    sid = None if from_supplier else _check_source(employee_id, fields.get('sourceId'))
     shrunk = [_shrink(data) for _, data in photos]
 
     def write(conn):
         with conn.cursor() as cur:
             cur.execute("""INSERT INTO cash_invoices
-                           (employee_id, source_id, site, note, typed_total, amount, added_by, ai_status,
+                           (kind, employee_id, source_id, site, note, typed_total, amount, added_by, ai_status,
                             supplier, invoice_no)
-                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
-                        (str(employee_id), sid, _text(fields.get('site'), 120), _text(fields.get('note'), 500),
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+                        ('supplier' if from_supplier else 'invoice', str(employee_id), sid, _text(fields.get('site'), 120), _text(fields.get('note'), 500),
                          total, total, added_by, 'pending' if shrunk else 'skipped',
                          _text(fields.get('supplier'), 200), _text(fields.get('invoiceNo'), 80)))
             iid = cur.fetchone()[0]
@@ -421,16 +430,32 @@ def buyer_view(buyer):
     }
 
 
+def staff_view(person):
+    """The staff page: what the company owes him for invoices he paid, and what he sent."""
+    import labour_log_service as labour_log
+    sources = _sources(person['id'])
+    totals = _totals(person['id'], sources)
+    rows = _invoice_rows(person['id'], limit=60)
+    photos = _photo_ids([r['id'] for r in rows])
+    return {
+        'sites': labour_log.list_sites(),
+        'owed': _num(-totals['withHim']),
+        'invoices': [_invoice_public(r, photos.get(r['id'], [])) for r in rows if r['kind'] != 'petty'],
+        'repayments': [{'id': s['id'], 'date': s['date'], 'amount': s['amount']} for s in reversed(sources)],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Office
 # ---------------------------------------------------------------------------
 
 def buyers():
-    """People with the link on, or with any cash record."""
+    """People with the link on, a staff page, or any cash record."""
     rows = db.q("""SELECT e.id, e.name, e.designation, e.cash_purchase_enabled, e.checkin_token,
                           (SELECT COUNT(*) FROM cash_invoices i WHERE i.employee_id = e.id AND NOT i.checked) AS unchecked
                    FROM employees e
                    WHERE e.cash_purchase_enabled
+                      OR EXISTS (SELECT 1 FROM app_users u WHERE u.employee_id = e.id AND u.active)
                       OR EXISTS (SELECT 1 FROM cash_sources s WHERE s.employee_id = e.id)
                       OR EXISTS (SELECT 1 FROM cash_invoices i WHERE i.employee_id = e.id)
                    ORDER BY e.name""")
@@ -440,7 +465,7 @@ def buyers():
 
 
 def overview(employee_id):
-    emp = db.q_one("SELECT id, name FROM employees WHERE id = %s", (str(employee_id),))
+    emp = db.q_one("SELECT id, name, cash_purchase_enabled FROM employees WHERE id = %s", (str(employee_id),))
     if emp is None:
         return None
     sources = _sources(employee_id)
@@ -453,6 +478,8 @@ def overview(employee_id):
             (dups if k in seen else seen).add(k)
     return {
         'employee': {'id': emp['id'], 'name': emp['name']},
+        # 'float': he spends money the company gave him. 'repay': he pays himself and is paid back.
+        'mode': 'float' if emp['cash_purchase_enabled'] or any(s['kind'] == 'cheque' for s in sources) else 'repay',
         'totals': _totals(employee_id, sources),
         'sources': sources,
         'invoices': [_invoice_office(r, photos.get(r['id'], []), dups) for r in rows],
@@ -489,9 +516,14 @@ def _choice(v, allowed, error):
 
 
 def update_invoice(invoice_id, changes):
-    row = db.q_one("SELECT id, employee_id FROM cash_invoices WHERE id = %s", (int(invoice_id),))
+    row = db.q_one("SELECT id, employee_id, kind, typed_total, inv_total FROM cash_invoices WHERE id = %s",
+                   (int(invoice_id),))
     if row is None:
         return None
+    if 'kind' in changes:
+        return _set_who_paid(row, changes['kind'])
+    if row['kind'] == 'supplier':       # nothing was paid: no amount and no money source to set
+        changes = {k: v for k, v in changes.items() if k not in ('amount', 'sourceId')}
     sets, params = [], []
     for key, value in changes.items():
         if key == 'sourceId':
@@ -505,6 +537,22 @@ def update_invoice(invoice_id, changes):
         raise CashError('Nothing to change')
     db.execute(f"UPDATE cash_invoices SET {', '.join(sets)}, updated_at = now() WHERE id = %s",
                params + [int(invoice_id)])
+    return True
+
+
+def _set_who_paid(row, kind):
+    """The office corrects 'I paid' / 'from the supplier'."""
+    if row['kind'] == 'petty' or kind not in ('invoice', 'supplier'):
+        raise CashError('Petty cash has no invoice' if row['kind'] == 'petty' else 'Choose who paid')
+    if kind == 'supplier':
+        db.execute("UPDATE cash_invoices SET kind = 'supplier', amount = 0, source_id = NULL, updated_at = now() "
+                   "WHERE id = %s", (row['id'],))
+        return True
+    amount = float(row['typed_total'] or 0) or float(row['inv_total'] or 0)
+    if amount <= 0:
+        raise CashError('Type the total on the invoice and save it first')
+    db.execute("UPDATE cash_invoices SET kind = 'invoice', amount = %s, updated_at = now() WHERE id = %s",
+               (amount, row['id']))
     return True
 
 
@@ -712,7 +760,8 @@ def export_xlsx(employee_id, date_from, date_to):
                 ws.append([n, r['day'], r['supplier'], r['supplier_trn'], r['invoice_no'],
                            _DOC_LABEL.get(doc, ''), (cat or '').capitalize(), ai.get('billedTo', ''),
                            _num(r['inv_ex_vat']), _num(r['inv_vat']), _num(r['inv_total']), _num(r['amount']),
-                           _source_label_of(r), r['site'], 'Yes' if r['checked'] else '', r['office_note'],
+                           'From the supplier, not paid by him' if r['kind'] == 'supplier' else _source_label_of(r),
+                           r['site'], 'Yes' if r['checked'] else '', r['office_note'],
                            len(photos.get(r['id'], []))])
                 ws.cell(row=ws.max_row, column=2).number_format = 'dd/mm/yyyy'
             sums, widths = ('I', 'J', 'K', 'L'), (5, 11, 30, 17, 14, 12, 11, 24, 11, 10, 12, 13, 24, 16, 8, 30, 7)

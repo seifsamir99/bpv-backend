@@ -516,7 +516,9 @@ def engineer_view(engineer):
     rows = db.q("""SELECT id, supplier, do_no, reference, site, note, checked, ai_status, created_at
                    FROM delivery_orders WHERE employee_id = %s AND added_by = 'employee'
                    ORDER BY created_at DESC LIMIT 40""", (str(engineer['id']),))
+    staff = db.q_one("SELECT language FROM app_users WHERE employee_id = %s", (str(engineer['id']),))
     return {'name': engineer['name'], 'sites': labour_log.list_sites(),
+            'language': staff['language'] if staff else 'en',
             'sent': [{'id': r['id'], 'supplier': r['supplier'], 'doNo': r['do_no'] or r['reference'], 'site': r['site'],
                       'note': r['note'], 'checked': r['checked'], 'reading': r['ai_status'] == 'pending',
                       'createdAt': _iso(r['created_at'])} for r in rows]}

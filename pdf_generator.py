@@ -1487,6 +1487,65 @@ class PDFGenerator:
         doc.build(el, onFirstPage=draw_bg, onLaterPages=draw_bg)
         return output_path
 
+    def generate_payslip(self, slip, period, output_path):
+        """slip = payslip_service figures (frozen at publish). On the letterhead, not signed or stamped."""
+        from xml.sax.saxutils import escape
+        doc, draw_bg, _, W = self._client_doc(output_path)
+        money = lambda v: '{:,.2f}'.format(float(v or 0))
+        num = lambda v: '{:g}'.format(float(v or 0))
+        title = ParagraphStyle('ps_t', fontName='Helvetica-Bold', fontSize=15, leading=19)
+        sub = ParagraphStyle('ps_s', fontName='Helvetica', fontSize=10.5, leading=14, textColor=colors.HexColor('#475569'))
+        n = ParagraphStyle('ps_n', fontName='Helvetica', fontSize=10, leading=13.5)
+        r = ParagraphStyle('ps_r', parent=n, alignment=TA_RIGHT)
+        b = ParagraphStyle('ps_b', parent=n, fontName='Helvetica-Bold')
+        br = ParagraphStyle('ps_br', parent=b, alignment=TA_RIGHT)
+        big = ParagraphStyle('ps_big', parent=b, fontSize=12, leading=16)
+        bigr = ParagraphStyle('ps_bigr', parent=big, alignment=TA_RIGHT)
+        note = ParagraphStyle('ps_note', parent=n, fontSize=8.5, leading=11, textColor=colors.HexColor('#64748b'))
+        line = colors.HexColor('#cbd5e1')
+
+        def reason(*parts):
+            text = ', '.join(p.strip() for p in parts if p and p.strip())
+            return '<br/><font size="8.5" color="#64748b">%s</font>' % escape(text) if text else ''
+
+        info = [['Name', slip['name']], ['Position', slip['designation'] or '-'],
+                ['Monthly salary', 'AED %s' % money(slip['salary'])], ['Paid days', num(slip['paidDays'])],
+                ['Paid by', slip['paymentMethod']]]
+        info_t = Table([[Paragraph(k, note), Paragraph(escape(v), n)] for k, v in info], colWidths=[W * 0.24, W * 0.76])
+        info_t.setStyle(TableStyle([('LEFTPADDING', (0, 0), (-1, -1), 0), ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                                    ('TOPPADDING', (0, 0), (-1, -1), 2), ('BOTTOMPADDING', (0, 0), (-1, -1), 2)]))
+
+        rows = [[Paragraph('Details', b), Paragraph('AED', br)],
+                [Paragraph('Basic pay', n), Paragraph(money(slip['basic']), r)]]
+        if slip['otPay']:
+            hours = '%s hours' % num(slip['otHours']) if slip['otHours'] else ''
+            rows.append([Paragraph('Overtime%s' % reason(hours), n), Paragraph(money(slip['otPay']), r)])
+        if slip['bonus']:
+            rows.append([Paragraph('Bonus%s' % reason(slip['bonusReason']), n), Paragraph(money(slip['bonus']), r)])
+        if slip['deduction']:
+            why = slip['deductionReason']
+            why = '' if why == 'other' and slip['deductionNote'] else why.capitalize()
+            rows.append([Paragraph('Deduction%s' % reason(why, slip['deductionNote']), n),
+                         Paragraph('-%s' % money(slip['deduction']), r)])
+        rows.append([Paragraph('Net salary', big), Paragraph(money(slip['net']), bigr)])
+        t = Table(rows, colWidths=[W * 0.72, W * 0.28])
+        t.setStyle(TableStyle([
+            ('LINEBELOW', (0, 0), (-1, 0), 0.8, colors.black), ('LINEBELOW', (0, 1), (-1, -2), 0.4, line),
+            ('LINEABOVE', (0, -1), (-1, -1), 0.8, colors.black), ('LINEBELOW', (0, -1), (-1, -1), 0.8, colors.black),
+            ('LEFTPADDING', (0, 0), (-1, -1), 0), ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+            ('TOPPADDING', (0, 0), (-1, -1), 6), ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP')]))
+        el = [Spacer(1, 10), Paragraph('Payslip', title), Paragraph(period, sub), Spacer(1, 12), info_t, Spacer(1, 16), t]
+        if slip.get('increaseFrom'):
+            el += [Spacer(1, 12), Paragraph('Your monthly salary increased from AED %s to AED %s this month.'
+                                            % (money(slip['increaseFrom']), money(slip['salary'])), n)]
+        el += [Spacer(1, 18), Paragraph('This payslip is made by computer and needs no signature. '
+                                        'If something looks wrong, tell the office.', note)]
+        doc.title = 'Payslip %s' % period
+        doc.author = 'Newell Electromechanical Works L.L.C'
+        doc.build(el, onFirstPage=draw_bg, onLaterPages=draw_bg)
+        return output_path
+
     def generate_hr_letter(self, letter_data, output_path):
         """Generate an HR salary/employment certificate on company letterhead"""
         import arabic_reshaper
