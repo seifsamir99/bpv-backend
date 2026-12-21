@@ -144,6 +144,16 @@ def user_of(token):
     return user
 
 
+def link_owner(token):
+    """The employee whose personal link this is, once they have chosen a password: from
+    then on the link alone opens nothing (the user's decision, 2026-12-21). None when the
+    person has no login (Shanawaz) or has not chosen a password yet, so nobody misses a
+    check-in. A login that is switched off keeps its link closed."""
+    row = db.q_one("""SELECT e.id FROM employees e JOIN app_users u ON u.employee_id = e.id
+                      WHERE e.checkin_token = %s AND u.password_hash IS NOT NULL""", (str(token or ''),))
+    return row['id'] if row else None
+
+
 def extend(token):
     """Used by the page when it opens: 30 more days from today. Short script
     sessions are left to run out."""

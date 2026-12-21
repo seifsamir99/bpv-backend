@@ -149,6 +149,9 @@ SESSION_COOKIE = 'newell_session'
 _OPEN_ROUTES = ('/api/health', '/api/auth/login', '/api/auth/logout', '/api/auth/session', '/api/auth/setup/<token>')
 _OPEN_PREFIXES = ('/api/checkin/<token>', '/api/crew/<token>', '/api/mr/<token>', '/api/cp/<token>',
                   '/api/do/<token>', '/api/cheque-release/public/<token>')
+# The open routes above that belong to one person. Once that person has a password,
+# the link alone is refused and their own login is needed as well (_link_refusal).
+_PERSON_LINKS = tuple(p for p in _OPEN_PREFIXES if not p.startswith('/api/cheque-release/'))
 
 
 # AI calls that can take longer than the 120 seconds Vercel waits: these may come
@@ -184,6 +187,23 @@ def _from_another_site():
                         'bpv-frontend.vercel.app', 'bpv-checkin.vercel.app', 'localhost:3000', 'localhost:3010')
 
 
+def _link_refusal():
+    """A personal link opened by someone who is not logged in as its owner -> the refusal, else None."""
+    if not request.url_rule.rule.startswith(_PERSON_LINKS) or not auth.login_required():
+        return None
+    owner = auth.link_owner(request.view_args.get('token'))
+    if owner is None:
+        return None
+    g.user = auth.user_of(request.cookies.get(SESSION_COOKIE))
+    if g.user is None:
+        return jsonify({'success': False, 'error': 'Log in to continue.', 'login': True}), 401
+    if g.user['employeeId'] != owner:
+        return jsonify({'success': False, 'error': 'This link belongs to someone else.'}), 403
+    if _from_another_site():
+        return jsonify({'success': False, 'error': 'Open the page again and retry.'}), 403
+    return None
+
+
 @app.before_request
 def _login_gate():
     g.user = None
@@ -191,7 +211,7 @@ def _login_gate():
         return None
     access = _access_of(request.url_rule.rule)
     if access == 'open':
-        return None
+        return _link_refusal()
     ticket = request.headers.get('X-Ticket') if request.url_rule.rule in _SLOW_ROUTES else None
     g.user = auth.use_ticket(ticket) if ticket else auth.user_of(request.cookies.get(SESSION_COOKIE))
     role = g.user['role'] if g.user else None
