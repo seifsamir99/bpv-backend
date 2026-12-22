@@ -292,7 +292,8 @@ def print_cheque(data, printed_by=''):
                          c['cheque_date'], c['purpose'], c['description'], c['project_code'],
                          c['ac_payee'], printed_by or ''))
             print_id = cur.fetchone()[0]
-            _remember_payee(cur, c['payee'], c['purpose'], c['project_code'], c['ac_payee'], used=True)
+            _remember_payee(cur, c['payee'], c['purpose'], c['project_code'], c['ac_payee'], used=True,
+                            description=str(data.get('description') or '').strip())
             nxt = next_number(c['cheque_no'])
             if nxt:
                 cur.execute("UPDATE cheque_books SET next_cheque_no = %s, updated_at = now() WHERE id = %s",
@@ -387,21 +388,25 @@ def payees():
 def _payee_json(r):
     return {'id': r['id'], 'name': r['name'], 'purpose': r['purpose'],
             'projectCode': r['project_code'] or '', 'acPayee': r['ac_payee'],
+            'description': r.get('description') or '',
             'timesUsed': r['times_used'],
             'lastUsed': r['last_used'].isoformat() if r['last_used'] else None}
 
 
-def _remember_payee(cur, name, purpose, project_code, ac_payee, used):
-    """Insert or update by name (case ignored); a print also counts a use."""
-    cur.execute("""INSERT INTO cheque_payees (name, purpose, project_code, ac_payee, times_used, last_used)
-                   VALUES (%s, %s, %s, %s, %s, CASE WHEN %s THEN now() END)
+def _remember_payee(cur, name, purpose, project_code, ac_payee, used, description=''):
+    """Insert or update by name (case ignored); a print also counts a use.
+    An empty description keeps the one already saved."""
+    cur.execute("""INSERT INTO cheque_payees (name, purpose, project_code, ac_payee, times_used, last_used,
+                                              description)
+                   VALUES (%s, %s, %s, %s, %s, CASE WHEN %s THEN now() END, %s)
                    ON CONFLICT ((lower(name))) DO UPDATE SET
                      name = EXCLUDED.name, purpose = EXCLUDED.purpose,
                      project_code = EXCLUDED.project_code, ac_payee = EXCLUDED.ac_payee,
+                     description = COALESCE(NULLIF(EXCLUDED.description, ''), cheque_payees.description),
                      times_used = cheque_payees.times_used + EXCLUDED.times_used,
                      last_used = COALESCE(EXCLUDED.last_used, cheque_payees.last_used)
                    RETURNING *""",
-                (name, purpose, project_code, ac_payee, 1 if used else 0, used))
+                (name, purpose, project_code, ac_payee, 1 if used else 0, used, description or ''))
     return cur.fetchone()
 
 
@@ -424,8 +429,17 @@ def save_payee(data):
         import psycopg2.extras
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             return _payee_json(_remember_payee(cur, name, purpose, project,
-                                               bool(data.get('acPayee', True)), used=False))
+                                               bool(data.get('acPayee', True)), used=False,
+                                               description=str(data.get('description') or '').strip()))
     return db.transaction(fn)
+
+
+def recent_descriptions(limit=40):
+    """The latest distinct BPV line descriptions, newest first, to pick from and edit."""
+    return [r['d'] for r in db.q("""
+        SELECT trim(description) AS d, max(id) AS last FROM bpv_line_items
+        WHERE trim(description) <> '' GROUP BY trim(description)
+        ORDER BY last DESC LIMIT %s""", (limit,))]
 
 
 def delete_payee(payee_id):

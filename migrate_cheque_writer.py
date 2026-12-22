@@ -91,6 +91,8 @@ create table if not exists cheque_payees (
   created_at   timestamptz not null default now()
 )""")
 db.execute("create unique index if not exists uq_cheque_payees_name on cheque_payees (lower(name))")
+# The payee's usual BPV description, filled in with the rest when it's picked.
+db.execute("alter table cheque_payees add column if not exists description text not null default ''")
 print("OK: cheque_payees")
 
 # Only the API (table owner) reads these; RLS with no policy shuts Supabase's public API out.

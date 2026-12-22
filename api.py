@@ -1122,6 +1122,11 @@ def cheque_save_payee():
     return _cheque_call(cheque_writer.save_payee, request.get_json(silent=True) or {})
 
 
+@app.route('/api/cheques/descriptions', methods=['GET'])
+def cheque_descriptions():
+    return _cheque_call(cheque_writer.recent_descriptions)
+
+
 @app.route('/api/cheques/saved-payees/<int:payee_id>', methods=['DELETE'])
 def cheque_delete_payee(payee_id):
     return _cheque_call(cheque_writer.delete_payee, payee_id)
