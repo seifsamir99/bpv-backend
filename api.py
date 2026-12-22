@@ -1112,6 +1112,21 @@ def cheque_payees():
     return _cheque_call(cheque_writer.payees)
 
 
+@app.route('/api/cheques/saved-payees', methods=['GET'])
+def cheque_saved_payees():
+    return _cheque_call(cheque_writer.list_saved_payees)
+
+
+@app.route('/api/cheques/saved-payees', methods=['POST'])
+def cheque_save_payee():
+    return _cheque_call(cheque_writer.save_payee, request.get_json(silent=True) or {})
+
+
+@app.route('/api/cheques/saved-payees/<int:payee_id>', methods=['DELETE'])
+def cheque_delete_payee(payee_id):
+    return _cheque_call(cheque_writer.delete_payee, payee_id)
+
+
 @app.route('/api/cheques/words', methods=['GET'])
 def cheque_words():
     """The amount in words exactly as it will print (one source: project_service.words)."""

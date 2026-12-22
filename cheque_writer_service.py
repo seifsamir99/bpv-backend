@@ -292,6 +292,7 @@ def print_cheque(data, printed_by=''):
                          c['cheque_date'], c['purpose'], c['description'], c['project_code'],
                          c['ac_payee'], printed_by or ''))
             print_id = cur.fetchone()[0]
+            _remember_payee(cur, c['payee'], c['purpose'], c['project_code'], c['ac_payee'], used=True)
             nxt = next_number(c['cheque_no'])
             if nxt:
                 cur.execute("UPDATE cheque_books SET next_cheque_no = %s, updated_at = now() WHERE id = %s",
@@ -370,10 +371,67 @@ def sample_payload(book):
 
 
 def payees():
-    """Names already used on BPV lines, most used first, for the Pay-to suggestions."""
+    """Pay-to suggestions: saved payees first (most used), then names already on BPV lines."""
+    saved = [r['name'] for r in db.q(
+        "SELECT name FROM cheque_payees ORDER BY times_used DESC, last_used DESC NULLS LAST, name")]
+    seen = {n.lower() for n in saved}
     rows = db.q("""SELECT trim(company) AS name, count(*) AS n FROM bpv_line_items
                    WHERE trim(company) <> '' GROUP BY trim(company) ORDER BY n DESC, name LIMIT 600""")
-    return [r['name'] for r in rows]
+    return saved + [r['name'] for r in rows if r['name'].lower() not in seen]
+
+
+# ---------------------------------------------------------------------------
+# Saved payees: a name with what it's for, its site and the crossing
+# ---------------------------------------------------------------------------
+
+def _payee_json(r):
+    return {'id': r['id'], 'name': r['name'], 'purpose': r['purpose'],
+            'projectCode': r['project_code'] or '', 'acPayee': r['ac_payee'],
+            'timesUsed': r['times_used'],
+            'lastUsed': r['last_used'].isoformat() if r['last_used'] else None}
+
+
+def _remember_payee(cur, name, purpose, project_code, ac_payee, used):
+    """Insert or update by name (case ignored); a print also counts a use."""
+    cur.execute("""INSERT INTO cheque_payees (name, purpose, project_code, ac_payee, times_used, last_used)
+                   VALUES (%s, %s, %s, %s, %s, CASE WHEN %s THEN now() END)
+                   ON CONFLICT ((lower(name))) DO UPDATE SET
+                     name = EXCLUDED.name, purpose = EXCLUDED.purpose,
+                     project_code = EXCLUDED.project_code, ac_payee = EXCLUDED.ac_payee,
+                     times_used = cheque_payees.times_used + EXCLUDED.times_used,
+                     last_used = COALESCE(EXCLUDED.last_used, cheque_payees.last_used)
+                   RETURNING *""",
+                (name, purpose, project_code, ac_payee, 1 if used else 0, used))
+    return cur.fetchone()
+
+
+def list_saved_payees():
+    return [_payee_json(r) for r in db.q(
+        "SELECT * FROM cheque_payees ORDER BY times_used DESC, last_used DESC NULLS LAST, name")]
+
+
+def save_payee(data):
+    """'Save supplier' without printing."""
+    name = re.sub(r'\s+', ' ', str(data.get('name') or '')).strip()
+    if not name:
+        raise ChequeError('Type the name first')
+    purpose = data.get('purpose') or 'supplier'
+    if purpose not in PURPOSES:
+        raise ChequeError('Unknown purpose')
+    project = (data.get('projectCode') or '').strip() or None
+
+    def fn(conn):
+        import psycopg2.extras
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            return _payee_json(_remember_payee(cur, name, purpose, project,
+                                               bool(data.get('acPayee', True)), used=False))
+    return db.transaction(fn)
+
+
+def delete_payee(payee_id):
+    if not db.q_one("DELETE FROM cheque_payees WHERE id = %s RETURNING id", (payee_id,)):
+        raise LookupError('Saved payee not found')
+    return {'id': payee_id}
 
 
 def is_printed_bpv(cur, bpv_no):

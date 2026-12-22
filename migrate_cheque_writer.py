@@ -7,6 +7,8 @@
                           plus a printer nudge, and the next leaf's number
   cheque_prints           every cheque printed from the app; a reprint rebuilds
                           the PDF from this row, nothing is stored as bytes
+  cheque_payees           saved payees: name + what it's for, site and crossing,
+                          filled in when the name is picked again
 
 Seeds the Mashreq and RAK books once (ON CONFLICT DO NOTHING), so a re-run
 never resets a layout the office has calibrated.
@@ -75,9 +77,26 @@ create table if not exists cheque_prints (
 db.execute("create index if not exists idx_cheque_prints_bpv_no on cheque_prints (bpv_no)")
 print("OK: cheque_prints")
 
+# Saved payees (2026-12-22): picking one fills in what it's for, the site and the
+# crossing. Saved by every print, or by "Save supplier" without printing.
+db.execute("""
+create table if not exists cheque_payees (
+  id           bigint generated always as identity primary key,
+  name         text not null,
+  purpose      text not null default 'supplier',
+  project_code text,
+  ac_payee     boolean not null default true,
+  times_used   integer not null default 0,
+  last_used    timestamptz,
+  created_at   timestamptz not null default now()
+)""")
+db.execute("create unique index if not exists uq_cheque_payees_name on cheque_payees (lower(name))")
+print("OK: cheque_payees")
+
 # Only the API (table owner) reads these; RLS with no policy shuts Supabase's public API out.
 db.execute("alter table cheque_books  enable row level security")
 db.execute("alter table cheque_prints enable row level security")
+db.execute("alter table cheque_payees enable row level security")
 print("OK: row level security")
 
 for bank, label in (("Mashreq", "Mashreq Bank"), ("RAK", "RAKBANK")):
