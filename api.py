@@ -26,6 +26,9 @@ import project_service as project_svc
 import client_invoices_service as client_invoices
 import cheque_release_service as cheque_release
 import cheque_signature_service as cheque_signature
+import cheque_writer_service as cheque_writer
+import cheque_pdf
+from new_bpv_service import BPVNumberTaken
 import statement_extraction
 import lpo_records_service
 import materials_service
@@ -586,6 +589,8 @@ def create_bpv_voucher():
 
         voucher = bpv_service.create_voucher(data)
         return jsonify({"success": True, "data": voucher})
+    except BPVNumberTaken as e:
+        return jsonify({"success": False, "error": str(e)}), 409
     except Exception as e:
         return jsonify({"success": False, "error": safe_error(e)}), 500
 
@@ -1040,6 +1045,104 @@ def cheque_signature_set():
         return jsonify({'success': False, 'error': str(e)}), 400
     except Exception as e:
         return jsonify({"success": False, "error": safe_error(e)}), 500
+
+
+# ============================================================================
+# CHEQUE WRITER (office only: print a cheque and make its BPV in one step)
+# See directives/cheque_writer.md
+# ============================================================================
+
+def _cheque_call(fn, *args):
+    try:
+        return jsonify({'success': True, 'data': fn(*args)})
+    except cheque_writer.DuplicateCheque as e:
+        return jsonify({'success': False, 'error': str(e), 'duplicate': True}), 409
+    except cheque_writer.ChequeError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except LookupError as e:
+        return jsonify({'success': False, 'error': str(e)}), 404
+    except Exception as e:
+        return jsonify({"success": False, "error": safe_error(e)}), 500
+
+
+def _cheque_pdf_response(book, data, test, name):
+    try:
+        pdf = cheque_pdf.generate_cheque(book, data, test=test)
+    except cheque_pdf.WordsDontFit as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    resp = Response(pdf, mimetype='application/pdf')
+    resp.headers['Content-Disposition'] = 'inline; filename="%s"' % name
+    return resp
+
+
+@app.route('/api/cheques/books', methods=['GET'])
+def cheque_books():
+    return _cheque_call(cheque_writer.list_books)
+
+
+@app.route('/api/cheques/books/<int:book_id>', methods=['PUT'])
+def cheque_book_update(book_id):
+    return _cheque_call(cheque_writer.update_book, book_id, request.json or {})
+
+
+@app.route('/api/cheques/books/<int:book_id>/test-print', methods=['POST'])
+def cheque_book_test_print(book_id):
+    """Calibration sheet with a sample cheque. The body may carry an unsaved layout
+    and nudge, so the office can try a change before saving it."""
+    body = request.json or {}
+    try:
+        book = cheque_writer.get_book(book_id)
+        if 'layout' in body:
+            book['layout'] = cheque_writer.clean_layout(body['layout'])
+        for k in ('offsetX', 'offsetY'):
+            if k in body:
+                book[k] = float(body[k])
+        sample = cheque_writer.sample_payload(book)
+        return _cheque_pdf_response(book, sample, bool(body.get('guides', True)), 'cheque-test.pdf')
+    except cheque_writer.ChequeError as e:
+        return jsonify({'success': False, 'error': str(e)}), 400
+    except LookupError as e:
+        return jsonify({'success': False, 'error': str(e)}), 404
+    except Exception as e:
+        return jsonify({"success": False, "error": safe_error(e)}), 500
+
+
+@app.route('/api/cheques/payees', methods=['GET'])
+def cheque_payees():
+    return _cheque_call(cheque_writer.payees)
+
+
+@app.route('/api/cheques/words', methods=['GET'])
+def cheque_words():
+    """The amount in words exactly as it will print (one source: project_service.words)."""
+    return _cheque_call(lambda: {'words': cheque_writer.amount_words(request.args.get('amount', '0'))})
+
+
+@app.route('/api/cheques/prints', methods=['GET'])
+def cheque_prints():
+    return _cheque_call(cheque_writer.list_prints)
+
+
+@app.route('/api/cheques/prints', methods=['POST'])
+def cheque_print():
+    who = g.user['name'] if g.get('user') else ''
+    return _cheque_call(cheque_writer.print_cheque, request.json or {}, who)
+
+
+@app.route('/api/cheques/prints/<int:print_id>/pdf', methods=['GET'])
+def cheque_print_pdf(print_id):
+    try:
+        book, data = cheque_writer.print_payload(print_id)
+        return _cheque_pdf_response(book, data, False, 'cheque-%d.pdf' % print_id)
+    except LookupError as e:
+        return jsonify({'success': False, 'error': str(e)}), 404
+    except Exception as e:
+        return jsonify({"success": False, "error": safe_error(e)}), 500
+
+
+@app.route('/api/cheques/prints/<int:print_id>/void', methods=['POST'])
+def cheque_print_void(print_id):
+    return _cheque_call(cheque_writer.void_print, print_id)
 
 
 # ============================================================================

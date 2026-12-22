@@ -17,6 +17,18 @@ from datetime import datetime
 import db
 
 
+PURPOSES = ('supplier', 'salary', 'loan', 'cash')
+
+
+class BPVNumberTaken(Exception):
+    """A new voucher's number already belongs to a printed cheque; api.py returns it as 409."""
+
+
+def _purpose(value):
+    value = (value or '').strip().lower()
+    return value if value in PURPOSES else None
+
+
 class NewBPVService:
 
     # -------------------------------------------------------------------------
@@ -71,6 +83,15 @@ class NewBPVService:
             with conn.cursor() as cur:
                 self._lock_bpv(cur, bpv_no)
                 if bpv_no:
+                    # A cheque printed on /cheque-writer may have taken this
+                    # number after /bpv suggested it; replacing it would wipe
+                    # that cheque's voucher. Edits go through update_voucher.
+                    cur.execute("SELECT 1 FROM cheque_prints WHERE bpv_no = %s "
+                                "AND status = 'printed' LIMIT 1", (bpv_no,))
+                    if cur.fetchone():
+                        raise BPVNumberTaken(
+                            f'BPV {bpv_no} was just used by a printed cheque. '
+                            'Close the form and open New Voucher again for a fresh number.')
                     cur.execute("DELETE FROM bpv_line_items WHERE trim(bpv_no) = %s",
                                 (bpv_no,))
                 self._insert_line_items(conn, data)
@@ -125,14 +146,16 @@ class NewBPVService:
                 cur.execute(
                     """INSERT INTO bpv_line_items
                        (bpv_no, date, type, sr_no, description, company,
-                        cheque_no, cheque_date, debit, credit, project_code)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                        cheque_no, cheque_date, debit, credit, project_code, purpose)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (bpv_no, date, pdc_type, str(item.get('srNo', '')),
                      item.get('description', ''), item.get('companyName', ''),
                      str(item.get('chequeNo', '')), item.get('chequeDate', ''),
                      _to_float(item.get('debit', 0)), _to_float(item.get('credit', 0)),
                      # /projects counts a tagged line without review
-                     (item.get('projectCode') or '').strip() or None))
+                     (item.get('projectCode') or '').strip() or None,
+                     # what the cheque was for (supplier/salary/loan/cash), see cheque_writer_service
+                     _purpose(item.get('purpose'))))
 
     def _constructed_voucher(self, data):
         bpv_no = str(data.get('bpvNo', '')).strip()
@@ -174,6 +197,7 @@ class NewBPVService:
                 'debit': _to_float(row.get('debit', 0)),
                 'credit': _to_float(row.get('credit', 0)),
                 'projectCode': row.get('project_code') or '',
+                'purpose': row.get('purpose') or '',
             }
             vouchers_map[bpv_no]['lineItems'].append(item)
             vouchers_map[bpv_no]['totalAmount'] += item['debit']
