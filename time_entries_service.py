@@ -16,7 +16,7 @@ below.
 """
 
 import secrets
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from psycopg2.extras import RealDictCursor
 
@@ -99,10 +99,100 @@ def _sync_attendance(cur, employee_id, entry_date, status):
         (status, str(employee_id), year, month))
 
 
+# ---------------------------------------------------------------------------
+# Overtime from the check-in / check-out times
+# ---------------------------------------------------------------------------
+# Only for people with employees.time_log_ot_from set (Ahmed Farouk, the
+# driver). The normal shift is 7 AM to 4 PM (8 hours + 1 hour break); time
+# before or after it is OT, each side rounded DOWN to the half hour. On a
+# Sunday the whole stretch is OT. The day's OT is derived from the two times
+# and never stored; only the month's total is written, into month_end.
+
+SHIFT_START = time(7, 0)
+SHIFT_END = time(16, 0)
+
+
+def _half_hours_down(delta):
+    """timedelta -> hours, rounded down to the half hour, never negative."""
+    return max(0, int(delta.total_seconds() // 1800)) / 2
+
+
+def ot_for_day(entry_date, check_in_at, check_out_at):
+    """OT hours for one day, or None when the times can't give an answer (no
+    check-out yet, or a mistyped one): the office has to fix that day."""
+    if not check_in_at or not check_out_at:
+        return None
+    # Whole minutes, so the result matches the times people see on screen
+    start = check_in_at.astimezone(UAE_TZ).replace(second=0, microsecond=0)
+    end = check_out_at.astimezone(UAE_TZ).replace(second=0, microsecond=0)
+    if end < start or end - start > timedelta(hours=24):
+        return None
+    if entry_date.weekday() == 6:
+        return _half_hours_down(end - start)
+    # Anchored to entry_date, so leaving after midnight still counts from 4 PM
+    shift_start = datetime.combine(entry_date, SHIFT_START, UAE_TZ)
+    shift_end = datetime.combine(entry_date, SHIFT_END, UAE_TZ)
+    return (_half_hours_down(min(end, shift_start) - start)
+            + _half_hours_down(end - max(start, shift_end)))
+
+
+def ot_json(row):
+    """OT fields for the office Time Log. otTracked is False for everyone whose
+    OT does not come from these times."""
+    entry_date, ot_from = row['entry_date'], row['time_log_ot_from']
+    tracked = bool(ot_from and entry_date >= ot_from)
+    ot = (ot_for_day(entry_date, row['check_in_at'], row['check_out_at'])
+          if tracked else None)
+    return {
+        'otTracked': tracked,
+        'otHours': ot,
+        'otSunday': entry_date.weekday() == 6,
+        # A finished day whose times give no OT figure: the office must fix it
+        'otNeedsFix': bool(tracked and row['check_in_at'] and ot is None
+                           and (row['check_out_at']
+                                or entry_date < datetime.now(UAE_TZ).date())),
+    }
+
+
+def _sync_month_end_ot(cur, employee_id, entry_date):
+    """Re-total the month's OT into month_end, weekday and Sunday apart.
+
+    Does nothing unless this person's OT comes from the Time Log for the WHOLE
+    month, and never touches a total the office typed (ot_source 'manual').
+    """
+    first = entry_date.replace(day=1)
+    cur.execute(
+        """SELECT 1 FROM employees
+           WHERE id = %s AND time_log_ot_from <= %s""", (str(employee_id), first))
+    if cur.fetchone() is None:
+        return
+    cur.execute(
+        """SELECT entry_date, check_in_at, check_out_at FROM time_entries
+           WHERE employee_id = %s AND entry_date >= %s
+             AND entry_date < (%s + interval '1 month')""",
+        (str(employee_id), first, first))
+    weekday = sunday = 0
+    for r in cur.fetchall():
+        ot = ot_for_day(r['entry_date'], r['check_in_at'], r['check_out_at']) or 0
+        if r['entry_date'].weekday() == 6:
+            sunday += ot
+        else:
+            weekday += ot
+    cur.execute(
+        """INSERT INTO month_end (employee_id, year, month, ot_hours, sunday_ot_hours, ot_source)
+           VALUES (%s, %s, %s, %s, %s, 'time_log')
+           ON CONFLICT (employee_id, year, month) DO UPDATE SET
+             ot_hours = EXCLUDED.ot_hours,
+             sunday_ot_hours = EXCLUDED.sunday_ot_hours,
+             ot_source = 'time_log'
+           WHERE month_end.ot_source <> 'manual'""",
+        (str(employee_id), first.year, first.month, weekday, sunday))
+
+
 def _write_and_sync(employee_id, entry_date, sql, params):
     """Run one time_entries write, then push the day it now describes into the
-    attendance grid — both in a single transaction, so the grid can never be
-    left disagreeing with the log.
+    attendance grid (and the month's OT, for those it applies to) — all in a
+    single transaction, so the grid can never be left disagreeing with the log.
 
     Re-reads the row rather than trusting the caller: an upsert's COALESCE may
     keep an older check-in time, and an admin edit may have cleared one.
@@ -116,6 +206,7 @@ def _write_and_sync(employee_id, entry_date, sql, params):
                 (str(employee_id), entry_date))
             row = cur.fetchone()
             _sync_attendance(cur, employee_id, entry_date, _attendance_status(row))
+            _sync_month_end_ot(cur, employee_id, entry_date)
     db.transaction(fn)
 
 
@@ -211,7 +302,9 @@ def set_time_log_access(employee_id, enabled):
 def get_today_entry(employee_id, entry_date=None):
     entry_date = entry_date or date.today()
     return db.q_one(
-        "SELECT * FROM time_entries WHERE employee_id = %s AND entry_date = %s",
+        """SELECT t.*, e.time_log_ot_from
+           FROM time_entries t JOIN employees e ON e.id = t.employee_id
+           WHERE t.employee_id = %s AND t.entry_date = %s""",
         (employee_id, entry_date))
 
 
@@ -234,14 +327,20 @@ def check_in(employee_id, entry_date=None, lat=None, lng=None):
 def check_out(employee_id, entry_date=None, lat=None, lng=None, early_leave=False, note=None):
     # No attendance sync here on purpose: check_in already wrote Present, and
     # rewriting it now would undo an office correction made during the day.
+    # The month's OT does follow, since it can only be known now.
     entry_date = _as_date(entry_date or date.today())
-    db.execute(
-        """UPDATE time_entries SET check_out_at = now(), check_out_lat = %s,
-             check_out_lng = %s, early_leave = %s, note = COALESCE(%s, note),
-             updated_at = now()
-           WHERE employee_id = %s AND entry_date = %s
-             AND check_in_at IS NOT NULL AND check_out_at IS NULL""",
-        (lat, lng, bool(early_leave), note, employee_id, entry_date))
+
+    def fn(conn):
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """UPDATE time_entries SET check_out_at = now(), check_out_lat = %s,
+                     check_out_lng = %s, early_leave = %s, note = COALESCE(%s, note),
+                     updated_at = now()
+                   WHERE employee_id = %s AND entry_date = %s
+                     AND check_in_at IS NOT NULL AND check_out_at IS NULL""",
+                (lat, lng, bool(early_leave), note, employee_id, entry_date))
+            _sync_month_end_ot(cur, employee_id, entry_date)
+    db.transaction(fn)
     return get_today_entry(employee_id, entry_date)
 
 
@@ -286,7 +385,7 @@ def list_entries(year, month, employee_id=None):
         where += " AND t.employee_id = %s"
         params.append(str(employee_id))
     rows = db.q(
-        f"""SELECT t.*, e.name, e.designation, e.type
+        f"""SELECT t.*, e.name, e.designation, e.type, e.time_log_ot_from
             FROM time_entries t
             JOIN employees e ON e.id = t.employee_id
             {where}
@@ -302,7 +401,7 @@ def list_day(entry_date, employee_id=None):
     sql = """SELECT e.id AS employee_id, e.name, e.designation, e.type,
                     t.id AS entry_id, t.check_in_at, t.check_in_lat, t.check_in_lng,
                     t.check_out_at, t.check_out_lat, t.check_out_lng,
-                    t.status, t.note, t.early_leave
+                    t.status, t.note, t.early_leave, e.time_log_ot_from
              FROM employees e
              LEFT JOIN time_entries t ON t.employee_id = e.id AND t.entry_date = %s
              WHERE e.time_log_enabled = true"""
@@ -312,8 +411,10 @@ def list_day(entry_date, employee_id=None):
         params.append(str(employee_id))
     sql += " ORDER BY e.name"
     rows = db.q(sql, tuple(params))
+    day = _as_date(entry_date)
     return [
         {
+            **ot_json({**r, 'entry_date': day}),
             'employeeId': r['employee_id'],
             'name': r['name'],
             'designation': r['designation'],
@@ -335,6 +436,7 @@ def list_day(entry_date, employee_id=None):
 
 def _entry_json(r):
     return {
+        **ot_json(r),
         'id': r['id'],
         'employeeId': r['employee_id'],
         'name': r['name'],
@@ -366,9 +468,10 @@ def delete_entry(entry_id):
         return False
 
     def fn(conn):
-        with conn.cursor() as cur:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute("DELETE FROM time_entries WHERE id = %s", (entry_id,))
             _sync_attendance(cur, row['employee_id'], row['entry_date'], '')
+            _sync_month_end_ot(cur, row['employee_id'], row['entry_date'])
     db.transaction(fn)
     return True
 
@@ -388,7 +491,10 @@ def update_entry(entry_id, check_in_at=None, check_out_at=None, note=None):
         """UPDATE time_entries SET check_in_at = %s, check_out_at = %s, note = %s, updated_at = now()
            WHERE id = %s""",
         (check_in_at, check_out_at, note, entry_id))
-    return db.q_one("SELECT * FROM time_entries WHERE id = %s", (entry_id,))
+    return db.q_one(
+        """SELECT t.*, e.time_log_ot_from
+           FROM time_entries t JOIN employees e ON e.id = t.employee_id
+           WHERE t.id = %s""", (entry_id,))
 
 
 def manual_check_in(employee_id, entry_date, check_in_at=None, check_out_at=None, note=None):

@@ -124,15 +124,18 @@ def _time_entry_json(row):
         'status': row['status'],
         'note': row['note'],
         'earlyLeave': bool(row['early_leave']),
+        **time_log.ot_json(row),
     }
 
 
 def _time_entry_json_public(row):
     """Serialize a time_entries row for the engineer's own self-service page —
-    everything except `note`, which may contain admin-only remarks about them."""
+    everything except `note`, which may contain admin-only remarks about them,
+    and the OT figures, which are the office's."""
     data = _time_entry_json(row)
     if data is not None:
-        data.pop('note', None)
+        for key in ('note', 'otTracked', 'otHours', 'otSunday', 'otNeedsFix'):
+            data.pop(key, None)
     return data
 
 

@@ -394,13 +394,19 @@ def _sync_month_end_ot(cur, emp_ids, year, month):
              ON l.employee_id = ids.id
             AND EXTRACT(YEAR FROM l.entry_date) = %s
             AND EXTRACT(MONTH FROM l.entry_date) = %s
+           -- OT that comes from the man's own check-in times (Ahmed Farouk)
+           -- is totalled by time_entries_service; a crew-sheet tick must not
+           -- reset it to the sheet's zero.
+           WHERE NOT EXISTS (
+             SELECT 1 FROM employees e
+             WHERE e.id = ids.id AND e.time_log_ot_from <= make_date(%s, %s, 1))
            GROUP BY ids.id
            ON CONFLICT (employee_id, year, month) DO UPDATE SET
              ot_hours = EXCLUDED.ot_hours,
              sunday_ot_hours = EXCLUDED.sunday_ot_hours,
              ot_source = 'log'
            WHERE month_end.ot_source <> 'manual'""",
-        (year, month, [str(e) for e in emp_ids], year, month))
+        (year, month, [str(e) for e in emp_ids], year, month, year, month))
 
 
 # ---------------------------------------------------------------------------

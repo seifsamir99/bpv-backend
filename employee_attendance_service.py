@@ -748,6 +748,7 @@ class EmployeeAttendanceService:
             'otHours': _parse_num(r['ot_hours']),              # weekday OT, x1.25
             'sundayOtHours': _parse_num(r['sunday_ot_hours']), # Sunday OT, x1
             # 'log'  = auto-summed from the engineers' daily labour_day_log
+            # 'time_log' = from the man's own check-in times (time_entries_service)
             # 'manual' = typed here by the office (and then never overwritten)
             'otSource': r['ot_source'] or 'manual',
             'bonus': _parse_num(r['bonus']),

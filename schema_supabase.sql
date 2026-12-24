@@ -22,7 +22,8 @@ create table if not exists bpv_line_items (
   cheque_date text not null default '',
   debit       numeric not null default 0,
   credit      numeric not null default 0,
-  project_code text                          -- /projects site tag (e.g. 'S108'); tagged lines count without review
+  project_code text,                         -- /projects site tag (e.g. 'S108'); tagged lines count without review
+  purpose     text                           -- supplier | salary | loan | cash (Cheque Writer + BPV form); null on older lines
 );
 create index if not exists idx_bpv_line_items_bpv_no on bpv_line_items (bpv_no);
 
@@ -64,6 +65,22 @@ create table if not exists cheque_release (
   primary key (kind, bpv_no, cheque_no)
 );
 
+-- Cheque signatures (/cheque-signatures + Dashboard): a row with signed=true
+-- means the manager has signed that cheque. Same key as cheque_release. A
+-- cheque with no row counts as NOT signed unless it is Released / Cleared /
+-- released on the manager's link. Cheques dated before 2026-12-19 were seeded
+-- signed. Added by migrate_cheque_signature.py; see directives/cheque_signatures.md.
+create table if not exists cheque_signature (
+  kind       text not null check (kind in ('PDC','CDC')),
+  bpv_no     text not null,
+  cheque_no  text not null,
+  signed     boolean not null default true,
+  signed_at  timestamptz,
+  updated_at timestamptz not null default now(),
+  primary key (kind, bpv_no, cheque_no)
+);
+alter table cheque_signature enable row level security;
+
 -- Tokens for links handed outside the office, one per purpose
 -- ('cheque_release' = the manager's cheque link). Resetting rotates the token.
 create table if not exists public_links (
@@ -97,7 +114,11 @@ create table if not exists employees (
   -- Whether this employee is one of the site engineers using Time Log
   -- check-in/check-out. Everyone gets a checkin_token, but only flagged
   -- employees show up in the Time Log roster/dropdown.
-  time_log_enabled    boolean not null default false
+  time_log_enabled    boolean not null default false,
+  -- First day this person's OT is worked out from their check-in / check-out
+  -- times (null = never). month_end is filled only for months that start on or
+  -- after it. Ahmed Farouk only. Added by migrate_time_log_ot.py.
+  time_log_ot_from    date
 );
 
 -- Attendance: grid layout, one row per employee per month — mirrors the
@@ -190,9 +211,22 @@ create table if not exists month_end (
   deduction_note   text    not null default '',
   -- Where ot_hours came from: 'log' = auto-summed from labour_day_log (the site
   -- engineers' daily entries), 'manual' = the office typed it on the Month-End
-  -- page. Once manual, the log stops overwriting it — office edits win.
+  -- page, 'time_log' = from his own check-in times (employees.time_log_ot_from).
+  -- Once manual, the log stops overwriting it — office edits win.
   ot_source        text    not null default 'manual',
   primary key (employee_id, year, month)
+);
+
+-- Payroll extra charges (pension, transfer fee...): the lines under the salary
+-- total on the Payroll page, one row per payroll month, items = jsonb list of
+-- {id, label, amount, payBy: 'Cash'|'Bank'}. Saved as they are edited.
+-- (migrate_payroll_extras.py)
+create table if not exists payroll_extras (
+  year        int   not null,
+  month       int   not null check (month between 1 and 12),
+  items       jsonb not null default '[]'::jsonb,
+  updated_at  timestamptz not null default now(),
+  primary key (year, month)
 );
 
 -- Labour daily site log: the digital version of the paper TIME SHEET ATTENDANCE
@@ -541,7 +575,8 @@ create table if not exists cash_invoices (
   checked       boolean not null default false,     -- office ticked it; the buyer can no longer remove it
   office_note   text not null default '',           -- never shown to the buyer
   kind          text not null default 'invoice'     -- 'petty' = cash he handed someone at site, no invoice
-                constraint ck_cash_invoices_kind check (kind in ('invoice', 'petty')),
+                constraint ck_cash_invoices_kind check (kind in ('invoice', 'petty', 'supplier')),
+               -- 'supplier' = the supplier handed him the invoice; he paid nothing, amount stays 0
   paid_to       text not null default '',           -- petty: who got the cash
   purpose       text not null default '',           -- petty: what it was for
   doc_type      text constraint ck_cash_invoices_doc_type
@@ -565,6 +600,70 @@ create table if not exists cash_invoice_photos (
   created_at timestamptz not null default now()
 );
 create index if not exists idx_cash_invoice_photos_inv on cash_invoice_photos (invoice_id, seq);
+
+-- Delivery Orders: suppliers' signed delivery notes (/delivery-orders; engineers send
+-- them from bpv-checkin /do/<token>). Only checked ones count as delivered; ordered /
+-- delivered / to come are DERIVED against lpo_records, never stored
+-- (execution/migrate_delivery_orders.py, directives/delivery_orders.md).
+-- employees.delivery_order_enabled is the office's per-person switch for the link.
+alter table employees add column if not exists delivery_order_enabled boolean not null default false;
+
+create table if not exists delivery_orders (
+  id            bigint generated always as identity primary key,
+  supplier      text not null default '',
+  supplier_trn  text not null default '',
+  do_no         text not null default '',           -- as printed; '' when the paper has none
+  reference     text not null default '',           -- job no. etc. ("Job 8345, partial 1st")
+  do_date       date,
+  received_date date,                               -- from the RECEIVED stamp / signature date
+  lpo_number    text not null default '',           -- lpo_records.lpo_number, or as printed if unknown
+  site          text not null default '',           -- a labour_sites name
+  note          text not null default '',           -- the engineer's note
+  office_note   text not null default '',           -- never shown to the engineer
+  added_by      text not null default 'office' check (added_by in ('office', 'employee')),
+  employee_id   text,
+  upload_id     text not null default '',           -- one office scan = one upload, one row per page until merged
+  upload_seq    int not null default 0,
+  edited        boolean not null default false,     -- office changed it: the page merge leaves it alone
+  checked       boolean not null default false,
+  ai_status     text not null default 'pending' check (ai_status in ('pending', 'done', 'failed', 'skipped')),
+  ai_error      text not null default '',
+  ai_data       jsonb,
+  created_at    timestamptz not null default now(),
+  updated_at    timestamptz not null default now()
+);
+create index if not exists idx_delivery_orders_created on delivery_orders (created_at desc);
+create index if not exists idx_delivery_orders_lpo on delivery_orders (lpo_number);
+create index if not exists idx_delivery_orders_upload on delivery_orders (upload_id, upload_seq);
+create index if not exists idx_delivery_orders_employee on delivery_orders (employee_id, created_at desc);
+
+create table if not exists delivery_order_lines (
+  id           bigint generated always as identity primary key,
+  order_id     bigint not null references delivery_orders (id) on delete cascade,
+  seq          int not null default 0,
+  item_code    text not null default '',
+  description  text not null default '',
+  unit         text not null default '',
+  qty          numeric not null default 0,
+  lpo_item_key text                                  -- materials_service.item_key of the LPO line; null = not matched
+);
+create index if not exists idx_delivery_order_lines_order on delivery_order_lines (order_id, seq);
+
+create table if not exists delivery_order_pages (
+  id         bigint generated always as identity primary key,
+  order_id   bigint not null references delivery_orders (id) on delete cascade,
+  seq        int not null default 0,
+  mime       text not null default 'image/jpeg',
+  data       bytea not null,                         -- upright JPEG, at most 1800 px
+  thumb      bytea,                                  -- 240 px
+  created_at timestamptz not null default now()
+);
+create index if not exists idx_delivery_order_pages_order on delivery_order_pages (order_id, seq);
+
+create table if not exists delivery_lpo_closed (     -- "nothing more to come" on this LPO
+  lpo_number text primary key,
+  closed_at  timestamptz not null default now()
+);
 
 -- Job Order history: same pattern as lpo_records, for generate_job_order().
 create table if not exists job_order_records (
@@ -984,3 +1083,138 @@ create table if not exists dashboard_dismissed_alerts (
   members       jsonb not null default '[]'::jsonb, -- array of strings; grows by union on re-dismiss
   dismissed_at  timestamptz not null default now()
 );
+
+-- ============================================================================
+-- Logins (execution/migrate_logins.py, directives/logins_and_staff_page.md).
+-- Only hashes are kept: password, session cookie, one-time set-up link.
+-- app_settings 'login_required' = the master switch that closes BPV Manager.
+-- payslips.data = the month's figures as they were when the office pressed
+-- Publish; a later payroll edit does not change them.
+-- ============================================================================
+create table if not exists app_users (
+  id             bigint generated always as identity primary key,
+  username       text not null unique check (username = lower(username)),
+  name           text not null,
+  role           text not null check (role in ('owner', 'office', 'staff')),
+  employee_id    text,                              -- staff only: whose page it opens
+  language       text not null default 'en' check (language in ('en', 'ar')),
+  password_hash  text,                              -- null until they choose one
+  active         boolean not null default true,
+  setup_hash     text unique,
+  setup_expires  timestamptz,
+  failed_count   int not null default 0,
+  locked_until   timestamptz,
+  last_login_at  timestamptz,
+  created_at     timestamptz not null default now(),
+  constraint ck_app_users_staff check ((role = 'staff') = (employee_id is not null))
+);
+create unique index if not exists idx_app_users_employee on app_users (employee_id) where employee_id is not null;
+
+create table if not exists app_sessions (
+  token_hash  text primary key,
+  user_id     bigint not null references app_users (id) on delete cascade,
+  created_at  timestamptz not null default now(),
+  expires_at  timestamptz not null
+);
+create index if not exists idx_app_sessions_user on app_sessions (user_id);
+
+create table if not exists app_settings (
+  key         text primary key,
+  value       jsonb not null,
+  updated_at  timestamptz not null default now()
+);
+insert into app_settings (key, value) values ('login_required', 'false') on conflict (key) do nothing;
+
+create table if not exists payslips (
+  employee_id   text not null,
+  year          int not null,
+  month         int not null check (month between 1 and 12),
+  data          jsonb not null,
+  published_at  timestamptz not null default now(),
+  published_by  text not null default '',
+  primary key (employee_id, year, month)
+);
+
+alter table app_users    enable row level security;
+alter table app_sessions enable row level security;
+alter table app_settings enable row level security;
+alter table payslips     enable row level security;
+
+-- ---------------------------------------------------------------------------
+-- Cheque Writer (/cheque-writer, 2026-12-22): print a cheque on the Mashreq / RAK
+-- leaf and save it as its own new BPV. Applied by migrate_cheque_writer.py.
+-- See directives/cheque_writer.md.
+-- ---------------------------------------------------------------------------
+-- One per bank cheque book. layout = where each field sits on the leaf, mm from
+-- its top-left corner (y = baseline), plus leaf size and page mode; offset_x/y =
+-- printer nudge in mm.
+create table if not exists cheque_books (
+  id             bigint generated always as identity primary key,
+  bank           text not null unique,
+  label          text not null default '',
+  next_cheque_no text not null default '',
+  layout         jsonb not null,
+  offset_x       numeric not null default 0,
+  offset_y       numeric not null default 0,
+  active         boolean not null default true,
+  updated_at     timestamptz not null default now()
+);
+
+-- Every printed cheque, void or not; a reprint rebuilds the PDF from this row.
+create table if not exists cheque_prints (
+  id          bigint generated always as identity primary key,
+  book_id     bigint not null references cheque_books(id),
+  cheque_no   text not null,
+  bpv_no      text not null,
+  kind        text not null check (kind in ('PDC','CDC')),
+  payee       text not null,
+  amount      numeric not null,
+  cheque_date date not null,
+  purpose     text not null,
+  description text not null default '',
+  project_code text,
+  ac_payee    boolean not null default true,   -- NOT NEGOTIABLE / A/C PAYEE ONLY crossing printed
+  status      text not null default 'printed' check (status in ('printed','void')),
+  printed_at  timestamptz not null default now(),
+  printed_by  text not null default '',
+  voided_at   timestamptz,
+  unique (book_id, cheque_no)
+);
+create index if not exists idx_cheque_prints_bpv_no on cheque_prints (bpv_no);
+
+-- Saved payees: picking one on the form fills in what it's for, the site and the
+-- crossing. Every print saves (and counts) its payee; "Save payee" saves without
+-- printing. Name is unique, case ignored.
+create table if not exists cheque_payees (
+  id           bigint generated always as identity primary key,
+  name         text not null,
+  purpose      text not null default 'supplier',
+  project_code text,
+  ac_payee     boolean not null default true,
+  times_used   integer not null default 0,
+  last_used    timestamptz,
+  created_at   timestamptz not null default now(),
+  description  text not null default ''         -- usual BPV description, filled in when picked
+);
+create unique index if not exists uq_cheque_payees_name on cheque_payees (lower(name));
+
+alter table cheque_books  enable row level security;
+alter table cheque_prints enable row level security;
+alter table cheque_payees enable row level security;
+
+-- ---------------------------------------------------------------------------
+-- Row level security on every table (2026-12-22, migrate_rls_all.py). The API
+-- connects as postgres (owner, BYPASSRLS), so the app is unaffected; with no
+-- policy, Supabase's public REST API can read and write nothing. Run this last
+-- (it covers tables made by migrate_*.py too); a new table also gets its own
+-- ALTER in its migrate_*.py.
+-- ---------------------------------------------------------------------------
+do $$
+declare t text;
+begin
+  for t in select c.relname from pg_class c join pg_namespace n on n.oid = c.relnamespace
+           where n.nspname = 'public' and c.relkind = 'r' and not c.relrowsecurity
+  loop
+    execute format('alter table public.%I enable row level security', t);
+  end loop;
+end $$;
